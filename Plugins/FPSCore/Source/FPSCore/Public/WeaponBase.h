@@ -720,6 +720,9 @@ public:
 
 	void CancelReload();
 
+	UFUNCTION(BlueprintCallable, Category = "Weapon Base")
+	void SetSecondaryMagazineVisible(bool bVisible);
+
 	UFUNCTION()
 	void OnLocalReloadEnded(UAnimMontage* Montage, bool bInterrupted);
 
@@ -894,6 +897,10 @@ protected:
 	/** The skeletal mesh used to hold the current magazine attachment */
 	UPROPERTY(BlueprintReadOnly, Category = "Components")
 	USkeletalMeshComponent *MagazineAttachment;
+
+	/** The reload-only magazine attached to Magazine_2. */
+	UPROPERTY(BlueprintReadOnly, Category = "Components")
+	USkeletalMeshComponent *SecondaryMagazineAttachment;
 
 	/** The skeletal mesh used to hold the current sights attachment */
 	UPROPERTY(BlueprintReadOnly, Category = "Components")

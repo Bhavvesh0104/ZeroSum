@@ -14,6 +14,11 @@
 #include "Camera/CameraComponent.h"
 #include "Net/UnrealNetwork.h"
 
+namespace
+{
+    const FName SecondaryMagazineSocket(TEXT("Magazine_2"));
+}
+
 // Sets default values
 AWeaponBase::AWeaponBase()
 {
@@ -52,6 +57,15 @@ AWeaponBase::AWeaponBase()
     MagazineAttachment->SetOnlyOwnerSee(true);
     MagazineAttachment->SetupAttachment(MeshComp, FName("Magazine"));
 
+    SecondaryMagazineAttachment = CreateDefaultSubobject<USkeletalMeshComponent>(TEXT("SecondaryMagazineAttachment"));
+    SecondaryMagazineAttachment->CastShadow = false;
+    SecondaryMagazineAttachment->SetOnlyOwnerSee(true);
+    SecondaryMagazineAttachment->SetupAttachment(MeshComp, SecondaryMagazineSocket);
+    SecondaryMagazineAttachment->SetRelativeTransform(FTransform::Identity);
+    SecondaryMagazineAttachment->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    SecondaryMagazineAttachment->SetVisibility(false);
+    SecondaryMagazineAttachment->SetHiddenInGame(true);
+
     SightsAttachment = CreateDefaultSubobject<USkeletalMeshComponent>(TEXT("SightsAttachment"));
     SightsAttachment->CastShadow = false;
     SightsAttachment->SetOnlyOwnerSee(true);
@@ -82,6 +96,7 @@ void AWeaponBase::PreInitializeComponents()
 void AWeaponBase::BeginPlay()
 {
     Super::BeginPlay();
+    SetSecondaryMagazineVisible(false);
 
     if (HasAuthority())
     {
@@ -235,6 +250,19 @@ void AWeaponBase::SetTPAttachment()
     }
 }
 
+void AWeaponBase::SetSecondaryMagazineVisible(bool bVisible)
+{
+    if (!SecondaryMagazineAttachment)
+    {
+        return;
+    }
+
+    const bool bShow = bVisible && SecondaryMagazineAttachment->GetSkeletalMeshAsset()
+        && MeshComp && MeshComp->DoesSocketExist(SecondaryMagazineSocket);
+    SecondaryMagazineAttachment->SetVisibility(bShow);
+    SecondaryMagazineAttachment->SetHiddenInGame(!bShow);
+}
+
 void AWeaponBase::SpawnAttachments()
 {
     //FIX: Verifying the DataTable pointer exists before dereferencing
@@ -264,6 +292,8 @@ void AWeaponBase::SpawnAttachments()
                 else if (AttachmentData->AttachmentType == EAttachmentType::Magazine)
                 {
                     MagazineAttachment->SetSkeletalMesh(AttachmentData->AttachmentMesh);
+                    SetSecondaryMagazineVisible(false);
+                    SecondaryMagazineAttachment->SetSkeletalMesh(AttachmentData->AttachmentMesh);
                     
                     if (AttachmentData->FiringSoundOverride) WeaponData.FireSound = AttachmentData->FiringSoundOverride;
                     if (AttachmentData->SilencedFiringSoundOverride) WeaponData.SilencedSound = AttachmentData->SilencedFiringSoundOverride;
@@ -917,6 +947,8 @@ void AWeaponBase::Client_RecoilRecovery_Implementation()
 
 void AWeaponBase::CancelReload()
 {
+	SetSecondaryMagazineVisible(false);
+
 	if (bIsReloading)
 	{
 		bIsReloading = false;
@@ -1070,6 +1102,8 @@ void AWeaponBase::Multi_UnequipWeaponAnim_Implementation()
 
 void AWeaponBase::UpdateAmmo()
 {
+    SetSecondaryMagazineVisible(false);
+
     if (bShowDebug)
     {
         GEngine->AddOnScreenDebugMessage(-1, 2.0f, FColor::Red, "UpdateAmmo", true);
