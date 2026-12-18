@@ -2,14 +2,20 @@
 
 #include "WeaponBase.h"
 #include "Animation/AnimationAsset.h"
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
+#include "Curves/CurveFloat.h"
+#include "TimerManager.h"
 #include "Animation/AnimSequence.h"
 #include "Engine/Engine.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/SkeletalMeshSocket.h"
 #include "Kismet/GameplayStatics.h"
 #include "DrawDebugHelpers.h"
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraComponent.h"
 #include "Math/UnrealMathUtility.h"
-#include "FPSCharacterController.h"
+#include "GameFramework/PlayerController.h"
 #include "FPSCharacter.h"
 #include "Camera/CameraComponent.h"
 #include "Net/UnrealNetwork.h"
@@ -17,6 +23,12 @@
 namespace
 {
     const FName SecondaryMagazineSocket(TEXT("Magazine_2"));
+
+    bool CanPlayWeaponAnimation(const USkeletalMeshComponent* WeaponMesh, const UAnimationAsset* Animation)
+    {
+        const USkeletalMesh* MeshAsset = WeaponMesh->GetSkeletalMeshAsset();
+        return MeshAsset && Animation && MeshAsset->GetSkeleton() == Animation->GetSkeleton();
+    }
 }
 
 // Sets default values
@@ -103,15 +115,15 @@ void AWeaponBase::BeginPlay()
         SetOwner(GetInstigator());
     }
 
-    // Getting a reference to the relevant row in the WeaponData DataTable
-    if (WeaponDataTable && (DataTableNameRef != ""))
+    if (WeaponDataTable && !DataTableNameRef.IsEmpty())
     {
-        WeaponData = *WeaponDataTable->FindRow<FStaticWeaponData>(FName(DataTableNameRef), FString(DataTableNameRef), true);
+        if (const FStaticWeaponData* Row = WeaponDataTable->FindRow<FStaticWeaponData>(
+                FName(*DataTableNameRef), TEXT("AWeaponBase::BeginPlay")))
+        {
+            BaseWeaponData = *Row;
+        }
     }
-    else
-    {
-        GEngine->AddOnScreenDebugMessage(-1, 10.0f, FColor::Red, TEXT("MISSING A WEAPON DATA TABLE NAME REFERENCE"));
-    }
+    WeaponData = BaseWeaponData;
 
     // Self-initialize runtime data if it hasn't been injected yet, guaranteeing full ammo on spawn
     if (HasAuthority() && GeneralWeaponData.ClipCapacity == 0)
@@ -140,59 +152,15 @@ void AWeaponBase::BeginPlay()
         GeneralWeaponData.ClipSize = GeneralWeaponData.ClipCapacity;
     }
 
-    // Setting our default animation values
-    // We set these here, but they can be overriden later by variables from applied attachments.
-
-    if (WeaponData.FP_WeaponEquip)
-    {
-        FP_WeaponEquip = WeaponData.FP_WeaponEquip;
-    }
-    if (WeaponData.TP_WeaponEquip)
-    {
-        TP_WeaponEquip = WeaponData.TP_WeaponEquip;
-    }
-    if (WeaponData.BS_Walk)
-    {
-        WalkBlendSpace = WeaponData.BS_Walk;
-    }
-    if (WeaponData.BS_Ads_Walk)
-    {
-        ADSWalkBlendSpace = WeaponData.BS_Ads_Walk;
-    }
-    if (WeaponData.Anim_Idle)
-    {
-        Anim_Idle = WeaponData.Anim_Idle;
-    }
-    if (WeaponData.Anim_Sprint)
-    {
-        Anim_Sprint = WeaponData.Anim_Sprint;
-    }
-    if (WeaponData.Anim_Ads_Idle)
-    {
-        Anim_ADS_Idle = WeaponData.Anim_Ads_Idle;
-    }
-
-    // Setting our recoil & recovery curves
-    if (VerticalRecoilCurve)
-    {
-        FOnTimelineFloat VerticalRecoilProgressFunction;
-        VerticalRecoilProgressFunction.BindUFunction(this, FName("HandleVerticalRecoilProgress"));
-        VerticalRecoilTimeline.AddInterpFloat(VerticalRecoilCurve, VerticalRecoilProgressFunction);
-    }
-
-    if (HorizontalRecoilCurve)
-    {
-        FOnTimelineFloat HorizontalRecoilProgressFunction;
-        HorizontalRecoilProgressFunction.BindUFunction(this, FName("HandleHorizontalRecoilProgress"));
-        HorizontalRecoilTimeline.AddInterpFloat(HorizontalRecoilCurve, HorizontalRecoilProgressFunction);
-    }
-
     if (RecoveryCurve)
     {
-        FOnTimelineFloat RecoveryProgressFunction;
-        RecoveryProgressFunction.BindUFunction(this, FName("Client_HandleRecoveryProgress"));
-        RecoilRecoveryTimeline.AddInterpFloat(RecoveryCurve, RecoveryProgressFunction);
+        FOnTimelineFloat RecoveryProgress;
+        RecoveryProgress.BindUFunction(this, GET_FUNCTION_NAME_CHECKED(AWeaponBase, HandleRecoveryProgress));
+        RecoilRecoveryTimeline.AddInterpFloat(RecoveryCurve, RecoveryProgress);
+        RecoilRecoveryTimeline.SetTimelineLengthMode(ETimelineLengthMode::TL_LastKeyFrame);
     }
+
+    SpawnAttachments();
 
     // Attaching weapons to their respective character meshes
     if (AFPSCharacter *CurrentPlayer = Cast<AFPSCharacter>(GetOwner()))
@@ -200,9 +168,7 @@ void AWeaponBase::BeginPlay()
         MeshComp->AttachToComponent(CurrentPlayer->GetHandsMesh(), FAttachmentTransformRules::SnapToTargetNotIncludingScale, GetStaticWeaponData()->FP_WeaponAttachmentSocketName);
         SetTPAttachment();
     }
-    
-    // If OnRep fired too early, this ensures the magazine still spawns once WeaponData is locally available.
-    SpawnAttachments();
+
 }
 
 void AWeaponBase::OnRep_Owner()
@@ -237,8 +203,29 @@ void AWeaponBase::GetLifetimeReplicatedProps(TArray<FLifetimeProperty> &OutLifet
     DOREPLIFETIME(AWeaponBase, GeneralWeaponData);
 }
 
-void AWeaponBase::OnRep_GeneralWeaponData()
+void AWeaponBase::OnRep_GeneralWeaponData(const FRuntimeWeaponData& PreviousData)
 {
+    if (PreviousData.WeaponAttachments != GeneralWeaponData.WeaponAttachments)
+    {
+        SpawnAttachments();
+    }
+
+    if (!GetWorldTimerManager().IsTimerActive(ShotDelay) &&
+        GeneralWeaponData.CompletedReloadId >= LastOwnerReloadCommit)
+    {
+        PredictedClipSize = GeneralWeaponData.ClipSize;
+    }
+}
+
+int32 AWeaponBase::GetLoadedAmmo() const
+{
+    return !HasAuthority() && PredictedClipSize != INDEX_NONE
+        ? PredictedClipSize : GeneralWeaponData.ClipSize;
+}
+
+void AWeaponBase::SetStaticWeaponData(const FStaticWeaponData& NewWeaponData)
+{
+    BaseWeaponData = NewWeaponData;
     SpawnAttachments();
 }
 
@@ -265,19 +252,45 @@ void AWeaponBase::SetSecondaryMagazineVisible(bool bVisible)
 
 void AWeaponBase::SpawnAttachments()
 {
-    //FIX: Verifying the DataTable pointer exists before dereferencing
+    WeaponData = BaseWeaponData;
+    DamageModifier = 0.0f;
+    PelletPitchModifier = 0.0f;
+    PelletYawModifier = 0.0f;
+    VerticalRecoilModifier = 1.0f;
+    HorizontalRecoilModifier = 1.0f;
+    VerticalCameraOffset = 0.0f;
+
+    WalkBlendSpace = WeaponData.BS_Walk;
+    ADSWalkBlendSpace = WeaponData.BS_Ads_Walk;
+    Anim_Idle = WeaponData.Anim_Idle;
+    Anim_ADS_Idle = WeaponData.Anim_Ads_Idle;
+    Anim_Sprint = WeaponData.Anim_Sprint;
+    Anim_Jump_Start = WeaponData.Anim_Jump_Start;
+    Anim_Jump_End = WeaponData.Anim_Jump_End;
+    Anim_Fall = WeaponData.Anim_Fall;
+    FP_WeaponEquip = WeaponData.FP_WeaponEquip;
+    TP_WeaponEquip = WeaponData.TP_WeaponEquip;
+
+    BarrelAttachment->SetSkeletalMesh(nullptr);
+    MagazineAttachment->SetSkeletalMesh(nullptr);
+    SecondaryMagazineAttachment->SetSkeletalMesh(nullptr);
+    SightsAttachment->SetSkeletalMesh(nullptr);
+    StockAttachment->SetSkeletalMesh(nullptr);
+    GripAttachment->SetSkeletalMesh(nullptr);
+    SetSecondaryMagazineVisible(false);
+
     if (WeaponData.bHasAttachments && WeaponData.AttachmentsDataTable != nullptr)
     {
         for (FName RowName : GeneralWeaponData.WeaponAttachments)
         {
             // Going through each of our attachments and updating our static weapon data accordingly
-            AttachmentData = WeaponData.AttachmentsDataTable->FindRow<FAttachmentData>(RowName, RowName.ToString(), true);
+            const FAttachmentData* AttachmentData = WeaponData.AttachmentsDataTable->FindRow<FAttachmentData>(RowName, RowName.ToString(), true);
 
             if (AttachmentData)
             {
                 DamageModifier += AttachmentData->BaseDamageImpact;
-                WeaponPitchModifier += AttachmentData->WeaponPitchVariationImpact;
-                WeaponYawModifier += AttachmentData->WeaponYawVariationImpact;
+                PelletPitchModifier += AttachmentData->WeaponPitchVariationImpact;
+                PelletYawModifier += AttachmentData->WeaponYawVariationImpact;
                 HorizontalRecoilModifier += AttachmentData->HorizontalRecoilMultiplier;
                 VerticalRecoilModifier += AttachmentData->VerticalRecoilMultiplier;
 
@@ -323,7 +336,6 @@ void AWeaponBase::SpawnAttachments()
                     if (AttachmentData->FP_Player_ADS_Shot) WeaponData.FP_Player_ADS_Shot = AttachmentData->FP_Player_ADS_Shot;
                     if (AttachmentData->TP_Player_ADS_Shot) WeaponData.TP_Player_ADS_Shot = AttachmentData->TP_Player_ADS_Shot;
                     
-                    WeaponData.AccuracyDebuff = AttachmentData->AccuracyDebuff;
                     WeaponData.bWaitForAnim = AttachmentData->bWaitForAnim;
                     WeaponData.bPreventRapidManualFire = AttachmentData->bPreventRapidManualFire;
                 }
@@ -389,322 +401,188 @@ void AWeaponBase::SpawnAttachments()
     }
 }
 
-// Start Fire
-
 void AWeaponBase::StartFire(FVector CameraLocation, FRotator CameraRotation)
 {
-    if (bCanFire)
+    if (GetWorldTimerManager().IsTimerActive(ShotDelay))
     {
-        // 1. Execute the very first shot immediately and synchronously
-        Fire(CameraLocation, CameraRotation);
+        return;
+    }
 
-        // 2. If the weapon is automatic, set a looping timer for subsequent shots
-        if (WeaponData.bAutomaticFire && WeaponData.RateOfFire > 0.0f)
-        {
-            GetWorldTimerManager().SetTimer(
-                ShotDelay, 
-                this, 
-                &AWeaponBase::AutomaticFireTimerCallback, 
-                (60.0f / WeaponData.RateOfFire), 
-                true
-            );
-        }
+    if (Fire(CameraLocation, CameraRotation))
+    {
+        ScheduleNextAutomaticShot();
+    }
+}
 
-        if (bShowDebug)
-        {
-            GEngine->AddOnScreenDebugMessage(-1, 2.0f, FColor::Orange, TEXT("Started firing sequence"));
-        }
-
-        // Simultaneously begins to play the recoil timeline locally
-        if (AFPSCharacter* PlayerCharacter = Cast<AFPSCharacter>(GetOwner()))
-        {
-            if (PlayerCharacter->IsLocallyControlled())
-            {
-                StartRecoil();
-            }
-        }
+void AWeaponBase::ScheduleNextAutomaticShot()
+{
+    if (WeaponData.bAutomaticFire && FMath::IsFinite(WeaponData.RateOfFire) &&
+        WeaponData.RateOfFire > 0.0f && GetLoadedAmmo() > 0 && !bIsReloading)
+    {
+        const float Delay = static_cast<float>(NextShotTime - GetWorld()->GetTimeSeconds());
+        GetWorldTimerManager().SetTimer(ShotDelay, this, &AWeaponBase::AutomaticFireTimerCallback,
+            FMath::Max(0.001f, Delay), false);
     }
 }
 
 void AWeaponBase::AutomaticFireTimerCallback()
 {
-    if (AFPSCharacter* PlayerChar = Cast<AFPSCharacter>(GetOwner()))
+    AFPSCharacter* Character = Cast<AFPSCharacter>(GetOwner());
+    if (!Character || !Character->CanUseWeaponForFire(this))
     {
-        if (PlayerChar->GetCameraComponent())
-        {
-            FVector UpdatedLoc = PlayerChar->GetCameraComponent()->GetComponentLocation();
-            FRotator UpdatedRot = PlayerChar->GetCameraComponent()->GetComponentRotation();
-            
-            // Execute the next automatic shot with real-time aim coordinates
-            Fire(UpdatedLoc, UpdatedRot);
-        }
+        StopFire();
+        return;
     }
-}
 
-// Start Recoil
-
-void AWeaponBase::StartRecoil()
-{
-    AFPSCharacter *PlayerCharacter = Cast<AFPSCharacter>(GetOwner());
-    AFPSCharacterController *CharacterController = Cast<AFPSCharacterController>(PlayerCharacter->GetController());
-
-    if (bCanFire && !bIsReloading && CharacterController)
+    if (Character->IsLocallyControlled())
     {
-        // Plays the recoil timelines and saves the current control rotation in order to recover to it
-        VerticalRecoilTimeline.PlayFromStart();
-        HorizontalRecoilTimeline.PlayFromStart();
-        ControlRotation = CharacterController->GetControlRotation();
-        bShouldRecover = true;
+        const UCameraComponent* Camera = Character->GetCameraComponent();
+        Fire(Camera->GetComponentLocation(), Camera->GetComponentRotation());
     }
-}
-
-bool AWeaponBase::Client_StartRecoil_Validate()
-{
-    return true;
-}
-
-void AWeaponBase::Client_StartRecoil_Implementation()
-{
-    StartRecoil();
-}
-
-void AWeaponBase::EnableFire()
-{
-    // Fairly self explanatory - allows the weapon to fire again after waiting for an animation to finish or finishing a reload
-    bCanFire = true;
-}
-
-void AWeaponBase::ReadyToFire()
-{
-    bIsWeaponReadyToFire = true;
+    else if (HasAuthority())
+    {
+        Fire(Character->GetWeaponViewOrigin(), Character->GetBaseAimRotation());
+    }
+    ScheduleNextAutomaticShot();
 }
 
 void AWeaponBase::StopFire()
 {
-    // Stops the gun firing (for automatic fire)
-    VerticalRecoilTimeline.Stop();
-    HorizontalRecoilTimeline.Stop();
-    
-    if (AFPSCharacter* PlayerChar = Cast<AFPSCharacter>(GetOwner()))
-    {
-        if (PlayerChar->IsLocallyControlled())
-        {
-            RecoilRecovery();
-        }
-    }
-    ShotsFired = 0;
-
-    if (WeaponData.bPreventRapidManualFire && bHasFiredRecently)
-    {
-        bHasFiredRecently = false;
-        bIsWeaponReadyToFire = false;
-        GetWorldTimerManager().ClearTimer(SpamFirePreventionDelay);
-        GetWorldTimerManager().SetTimer(SpamFirePreventionDelay, this, &AWeaponBase::ReadyToFire, GetWorldTimerManager().GetTimerRemaining(ShotDelay), false, GetWorldTimerManager().GetTimerRemaining(ShotDelay));
-    }
     GetWorldTimerManager().ClearTimer(ShotDelay);
-}
-
-bool AWeaponBase::Client_StopFire_Validate()
-{
-    return true;
-}
-
-void AWeaponBase::Client_StopFire_Implementation()
-{
-    StopFire();
-}
-
-void AWeaponBase::Fire(FVector CameraLocation, FRotator CameraRotation)
-{
-    // Allowing the gun to fire if it has ammunition, is not reloading and the bCanFire variable is true
-    if (bCanFire && bIsWeaponReadyToFire && GeneralWeaponData.ClipSize > 0 && !bIsReloading)
+    if (bRecoilBurstActive && bShouldRecover && RecoveryCurve)
     {
-        // Casting to the player character
-        AFPSCharacter *PlayerCharacter = Cast<AFPSCharacter>(GetOwner());
+        bCaptureRecoveryStart = true;
+        RecoilRecoveryTimeline.PlayFromStart();
+    }
+    bRecoilBurstActive = false;
+}
 
-        // Printing debug strings
-        if (bShowDebug)
+bool AWeaponBase::Fire(const FVector& CameraLocation, const FRotator& CameraRotation)
+{
+    AFPSCharacter* Character = Cast<AFPSCharacter>(GetOwner());
+    if (!Character || !Character->CanUseWeaponForFire(this) || bIsReloading)
+    {
+        return false;
+    }
+
+    const bool bAuthority = HasAuthority();
+    const int32 LoadedAmmo = GetLoadedAmmo();
+    if (LoadedAmmo <= 0)
+    {
+        StopFire();
+        if (bAuthority && !Character->TryBeginReload(this, EReloadReason::AutomaticEmpty))
         {
-            GEngine->AddOnScreenDebugMessage(-1, 2.0f, FColor::Red, "Fire", true);
-            GEngine->AddOnScreenDebugMessage(-1, 2.0f, FColor::Green, FString::FromInt(GeneralWeaponData.ClipSize > 0 && !bIsReloading), true);
+            Multi_Fire_NoBullets();
         }
+        return false;
+    }
 
-        // Subtracting from the ammunition count of the weapon
-        GeneralWeaponData.ClipSize -= 1;
+    const double Now = GetWorld()->GetTimeSeconds();
+    if (Now + 0.001 < NextShotTime)
+    {
+        return false;
+    }
 
-        const int NumberOfShots = WeaponData.bIsShotgun ? WeaponData.ShotgunPellets : 1;
-        // We run this for the number of bullets/projectiles per shot, in order to support shotguns
+    if (bAuthority)
+    {
+        --GeneralWeaponData.ClipSize;
+    }
+    else
+    {
+        PredictedClipSize = LoadedAmmo - 1;
+    }
 
-        for (int i = 0; i < NumberOfShots; i++)
+    const bool bAiming = Character->IsPlayerAiming();
+    if (Character->IsLocallyControlled())
+    {
+        ApplyRecoil(*Character, bAiming);
+    }
+
+    const float SpreadAngle = bAiming ? WeaponData.ADSSpreadAngle : WeaponData.HipFireSpreadAngle;
+    const float Cone = FMath::DegreesToRadians(FMath::Clamp(
+        FMath::IsFinite(SpreadAngle) ? SpreadAngle : 0.0f, 0.0f, 89.0f));
+    const FVector AimDirection = CameraRotation.Vector();
+    const FVector ShotDirection = Cone > 0.0f ? FMath::VRandCone(AimDirection, Cone) : AimDirection;
+    const float PelletSpread = FMath::Max(FMath::Abs(WeaponData.WeaponPitchVariation + PelletPitchModifier),
+        FMath::Abs(WeaponData.WeaponYawVariation + PelletYawModifier));
+    const float PelletCone = WeaponData.bIsShotgun && FMath::IsFinite(PelletSpread)
+        ? FMath::DegreesToRadians(FMath::Clamp(PelletSpread, 0.0f, 89.0f)) : 0.0f;
+    const int32 PelletCount = WeaponData.bIsShotgun ? WeaponData.ShotgunPellets : 1;
+    const float TraceRange = WeaponData.bIsShotgun ? WeaponData.ShotgunRange : WeaponData.LengthMultiplier;
+    FCollisionQueryParams QueryParams;
+    QueryParams.AddIgnoredActor(this);
+    QueryParams.AddIgnoredActor(Character);
+    QueryParams.bTraceComplex = false;
+    QueryParams.bReturnPhysicalMaterial = true;
+
+    for (int32 Pellet = 0; Pellet < PelletCount; ++Pellet)
+    {
+        const FVector Direction = PelletCone > 0.0f ? FMath::VRandCone(ShotDirection, PelletCone) : ShotDirection;
+        const FVector TraceEnd = CameraLocation + Direction * TraceRange;
+        FHitResult Hit;
+        const bool bHit = GetWorld()->LineTraceSingleByChannel(
+            Hit, CameraLocation, TraceEnd, ECC_GameTraceChannel1, QueryParams);
+        if (bHit)
         {
-
-            // Calculating the start and end points of our line trace, and applying randomised variation
-            TraceStart = CameraLocation;
-            TraceStartRotation = CameraRotation;
-
-            float AccuracyMultiplier = 1.0f;
-            if (PlayerCharacter->GetMovementState() == EMovementState::State_Sprint)
+            if (bAuthority && Hit.GetActor())
             {
-                AccuracyMultiplier = WeaponData.AccuracyDebuff;
+                const float RangeSample = WeaponData.DamageFalloffCurve
+                    ? WeaponData.DamageFalloffCurve->GetFloatValue(Hit.Distance) : 1.0f;
+                const float RangeMult = FMath::IsFinite(RangeSample) ? FMath::Clamp(RangeSample, 0.0f, 1.0f) : 1.0f;
+                const float HeadMult = WeaponData.HeadshotDamageSurface &&
+                    Hit.PhysMaterial.Get() == WeaponData.HeadshotDamageSurface ? WeaponData.HeadshotMultiplier : 1.0f;
+                UGameplayStatics::ApplyPointDamage(Hit.GetActor(),
+                    (WeaponData.BaseDamage + DamageModifier) * RangeMult * HeadMult,
+                    Direction, Hit, Character->GetController(), this, DamageType);
             }
 
-            TraceStartRotation.Pitch += FMath::FRandRange(-((WeaponData.WeaponPitchVariation + WeaponPitchModifier) * AccuracyMultiplier), (WeaponData.WeaponPitchVariation + WeaponPitchModifier) * AccuracyMultiplier);
-            TraceStartRotation.Yaw += FMath::FRandRange(-((WeaponData.WeaponYawVariation + WeaponYawModifier) * AccuracyMultiplier), (WeaponData.WeaponYawVariation + WeaponYawModifier) * AccuracyMultiplier);
-            TraceDirection = TraceStartRotation.Vector();
-            TraceEnd = TraceStart + (TraceDirection * (WeaponData.bIsShotgun ? WeaponData.ShotgunRange : WeaponData.LengthMultiplier));
-
-            // Applying Recoil to the weapon locally
-            if (PlayerCharacter->IsLocallyControlled())
+            if (UInventoryComponent* Inventory = Character->GetInventoryComponent())
             {
-                Recoil();
-            }
-
-            EndPoint = TraceEnd;
-
-            // Sets the default values for our trace query
-            QueryParams.AddIgnoredActor(this);
-            QueryParams.AddIgnoredActor(PlayerCharacter);
-            // Must be false to hit the Physics Asset capsules. True attempts per-poly collision, which Skeletal Meshes ignore.
-            QueryParams.bTraceComplex = false;
-            QueryParams.bReturnPhysicalMaterial = true;
-
-            // Drawing a line trace based on the parameters calculated previously
-            if (GetWorld()->LineTraceSingleByChannel(Hit, TraceStart, TraceEnd, ECC_GameTraceChannel1, QueryParams))
-            {
-                // Drawing debug line trace
-                if (bShowDebug)
-                {
-                    USkeletalMeshComponent* TraceMesh = (WeaponData.bHasAttachments && BarrelAttachment->DoesSocketExist(WeaponData.MuzzleLocation)) ? BarrelAttachment : MeshComp;
-
-                    // Debug line from muzzle to hit location
-                    DrawDebugLine(
-                        GetWorld(), TraceMesh->GetSocketLocation(WeaponData.MuzzleLocation), Hit.Location,
-                        FColor::Red, false, 10.0f, 0.0f, 2.0f);
-
-                    if (bDrawObstructiveDebugs)
-                    {
-                        // Debug line from camera to hit location
-                        DrawDebugLine(GetWorld(), TraceStart, Hit.Location, FColor::Orange, false, 10.0f, 0.0f, 2.0f);
-
-                        // Debug line from camera to target location
-                        DrawDebugLine(GetWorld(), TraceStart, TraceEnd, FColor::Green, false, 10.0f, 0.0f, 2.0f);
-                    }
-                }
-
-                // Resetting finalDamage
-                FinalDamage = 0.0f;
-
-                // Setting finalDamage based on the type of surface hit
-                FinalDamage = (WeaponData.BaseDamage + DamageModifier);
-
-                if (Hit.PhysMaterial.Get() == WeaponData.HeadshotDamageSurface)
-                {
-                    FinalDamage = (WeaponData.BaseDamage + DamageModifier) * WeaponData.HeadshotMultiplier;
-                }
-
-                AActor *HitActor = Hit.GetActor();
-
-                // Applying the previously set damage to the hit actor
-                UGameplayStatics::ApplyPointDamage(HitActor, FinalDamage, TraceDirection, Hit, GetOwner()->GetInstigatorController(), this, DamageType);
-
-                EndPoint = Hit.Location;
-
-                // Passing hit delegate to InventoryComponent
-                AFPSCharacter *PlayerRef = Cast<AFPSCharacter>(GetOwner());
-                if (PlayerRef)
-                {
-                    UInventoryComponent *PlayerInventoryComp = PlayerRef->FindComponentByClass<UInventoryComponent>();
-                    if (IsValid(PlayerInventoryComp))
-                    {
-                        PlayerInventoryComp->EventHitActor.Broadcast(Hit);
-                    }
-                }
-            }
-            else
-            {
-                // Drawing debug line trace
-                if (bShowDebug)
-                {
-                    USkeletalMeshComponent* TraceMesh = (WeaponData.bHasAttachments && BarrelAttachment->DoesSocketExist(WeaponData.MuzzleLocation)) ? BarrelAttachment : MeshComp;
-
-                    DrawDebugLine(
-                        GetWorld(), TraceMesh->GetSocketLocation(WeaponData.MuzzleLocation), TraceEnd,
-                        FColor::Red, false, 10.0f, 0.0f, 2.0f);
-
-                    if (bDrawObstructiveDebugs)
-                    {
-                        // Debug line from camera to target location
-                        DrawDebugLine(GetWorld(), TraceStart, TraceEnd, FColor::Green, false, 10.0f, 0.0f, 2.0f);
-                    }
-                }
-            }
-            if (HasAuthority()) { Multi_Fire(Hit); } else { PlayHitVFX(Hit); }
-        }
-        if (HasAuthority()) { Multi_FireOnce(); } else { PlayFireVFX(); }
-        
-        if (!WeaponData.bAutomaticFire)
-        {
-            VerticalRecoilTimeline.Stop();
-            HorizontalRecoilTimeline.Stop();
-            if (PlayerCharacter->IsLocallyControlled())
-            {
-                RecoilRecovery();
-            }
-        }
-
-        if (!WeaponData.bIsShotgun)
-        {
-            if (WeaponData.Gun_Shot)
-            {
-                if (WeaponData.bWaitForAnim)
-                {
-                    // Preventing the player from firing the weapon until the animation finishes playing
-                    const float AnimWaitTime = WeaponData.Gun_Shot->GetPlayLength();
-                    bCanFire = false;
-                    // Reset the timer handle
-                    GetWorldTimerManager().ClearTimer(AnimationWaitDelay);
-                    GetWorldTimerManager().SetTimer(AnimationWaitDelay, this, &AWeaponBase::EnableFire, AnimWaitTime, false, AnimWaitTime);
-                }
+                Inventory->EventHitActor.Broadcast(Hit);
             }
         }
         else
         {
-            if (WeaponData.Gun_Shot)
+            Hit.Location = TraceEnd;
+        }
+
+        if (bShowDebug)
+        {
+            const USkeletalMeshComponent* TraceMesh = WeaponData.bHasAttachments &&
+                BarrelAttachment->DoesSocketExist(WeaponData.MuzzleLocation) ? BarrelAttachment : MeshComp;
+            DrawDebugLine(GetWorld(), TraceMesh->GetSocketLocation(WeaponData.MuzzleLocation),
+                Hit.Location, FColor::Red, false, 10.0f, 0, 2.0f);
+            if (bDrawObstructiveDebugs)
             {
-                if (!ShotGunFiredFirstShot)
-                {
-                    if (WeaponData.bWaitForAnim)
-                    {
-                        // Preventing the player from firing the weapon until the animation finishes playing
-                        const float AnimWaitTime = WeaponData.Gun_Shot->GetPlayLength();
-                        bCanFire = false;
-                        // Reset the timer handle
-                        GetWorldTimerManager().ClearTimer(AnimationWaitDelay);
-                        GetWorldTimerManager().SetTimer(AnimationWaitDelay, this, &AWeaponBase::EnableFire, AnimWaitTime, false, AnimWaitTime);
-                    }
-                    ShotGunFiredFirstShot = true;
-                }
-                else
-                {
-                    if (WeaponData.bWaitForAnim)
-                    {
-                        // Preventing the player from firing the weapon until the animation finishes playing
-                        const float AnimWaitTime = WeaponData.ShotGun_Shot2->GetPlayLength();
-                        bCanFire = false;
-                        // Reset the timer handle
-                        GetWorldTimerManager().ClearTimer(AnimationWaitDelay);
-                        GetWorldTimerManager().SetTimer(AnimationWaitDelay, this, &AWeaponBase::EnableFire, AnimWaitTime, false, AnimWaitTime);
-                    }
-                    ShotGunFiredFirstShot = false;
-                }
+                DrawDebugLine(GetWorld(), CameraLocation, TraceEnd, FColor::Green, false, 10.0f, 0, 2.0f);
             }
         }
-        bHasFiredRecently = true;
+
+        if (bAuthority) Multi_Fire(Hit);
+        else PlayHitVFX(Hit);
     }
-    else if (bCanFire && !bIsReloading)
+
+    const UAnimSequence* ShotAnimation = bUseSecondShotgunAnimation && WeaponData.ShotGun_Shot2
+        ? WeaponData.ShotGun_Shot2 : WeaponData.Gun_Shot;
+    const float CycleTime = WeaponData.bWaitForAnim && ShotAnimation ? ShotAnimation->GetPlayLength() : 0.0f;
+    const float ShotInterval = (WeaponData.bAutomaticFire || WeaponData.bPreventRapidManualFire) &&
+        FMath::IsFinite(WeaponData.RateOfFire) && WeaponData.RateOfFire > 0.0f ? 60.0f / WeaponData.RateOfFire : 0.0f;
+    NextShotTime = Now + FMath::Max(ShotInterval, CycleTime);
+    ShotAnimationEndTime = Now + CycleTime;
+
+    if (bAuthority) Multi_FireOnce();
+    else PlayFireVFX();
+
+    if (!WeaponData.bAutomaticFire || LoadedAmmo == 1)
     {
-        if (HasAuthority()) { Multi_Fire_NoBullets(); } else { PlayNoBulletsVFX(); }
+        StopFire();
     }
+    if (bAuthority && LoadedAmmo == 1)
+    {
+        Character->TryBeginReload(this, EReloadReason::AutomaticEmpty);
+    }
+
+    return true;
 }
 
 bool AWeaponBase::Multi_Fire_Validate(FHitResult HitResult)
@@ -720,12 +598,6 @@ void AWeaponBase::Multi_Fire_Implementation(FHitResult HitResult)
 
 void AWeaponBase::PlayHitVFX(FHitResult HitResult)
 {
-    FRotator EjectionSpawnVector = FRotator::ZeroRotator;
-    EjectionSpawnVector.Yaw = 270.0f;
-    UNiagaraFunctionLibrary::SpawnSystemAttached(EjectedCasing, MagazineAttachment, FName("ejection_port"), FVector::ZeroVector, EjectionSpawnVector, EAttachLocation::SnapToTarget, true, true);
-
-    EndPoint = HitResult.Location;
-
     USkeletalMeshComponent* TargetMuzzleMesh = MeshComp;
     if (AFPSCharacter* PlayerCharacter = Cast<AFPSCharacter>(GetOwner()))
     {
@@ -739,7 +611,7 @@ void AWeaponBase::PlayHitVFX(FHitResult HitResult)
         }
     }
 
-    const FRotator ParticleRotation = (EndPoint - TargetMuzzleMesh->GetSocketLocation(WeaponData.MuzzleLocation)).Rotation();
+    const FRotator ParticleRotation = (HitResult.Location - TargetMuzzleMesh->GetSocketLocation(WeaponData.MuzzleLocation)).Rotation();
 
     // Spawns the bullet trace properly, ignoring if null in the datatable
     UNiagaraFunctionLibrary::SpawnSystemAtLocation(
@@ -751,16 +623,22 @@ void AWeaponBase::PlayHitVFX(FHitResult HitResult)
 
     // Selecting the hit effect based on the hit physical surface material (hit.PhysMaterial.Get()) and spawning it (Niagara)
 
-    if (HitResult.PhysMaterial.Get() == WeaponData.NormalDamageSurface || HitResult.PhysMaterial.Get() == WeaponData.HeadshotDamageSurface)
+    if (!HitResult.bBlockingHit)
+    {
+        return;
+    }
+
+    const UPhysicalMaterial* Material = HitResult.PhysMaterial.Get();
+    if (Material && (Material == WeaponData.NormalDamageSurface || Material == WeaponData.HeadshotDamageSurface))
     {
         UNiagaraFunctionLibrary::SpawnSystemAttached(WeaponData.EnemyHitEffect, HitResult.GetComponent(), "", HitResult.ImpactPoint, FRotator::ZeroRotator, EAttachLocation::KeepWorldPosition, false);
     }
 
-    else if (HitResult.PhysMaterial.Get() == WeaponData.GroundSurface)
+    else if (Material && Material == WeaponData.GroundSurface)
     {
         UNiagaraFunctionLibrary::SpawnSystemAttached(WeaponData.GroundHitEffect, HitResult.GetComponent(), "", HitResult.ImpactPoint, FRotator::ZeroRotator, EAttachLocation::KeepWorldPosition, false);
     }
-    else if (HitResult.PhysMaterial.Get() == WeaponData.RockSurface)
+    else if (Material && Material == WeaponData.RockSurface)
     {
         UNiagaraFunctionLibrary::SpawnSystemAttached(WeaponData.RockHitEffect, HitResult.GetComponent(), "", HitResult.ImpactPoint, FRotator::ZeroRotator, EAttachLocation::KeepWorldPosition, false);
     }
@@ -783,33 +661,22 @@ void AWeaponBase::Multi_FireOnce_Implementation()
 
 void AWeaponBase::PlayFireVFX()
 {
-    // Playing an animation on the weapon mesh
-    if (!WeaponData.bIsShotgun)
+    if (UAnimSequence* ShotAnimation = bUseSecondShotgunAnimation && WeaponData.ShotGun_Shot2
+            ? WeaponData.ShotGun_Shot2 : WeaponData.Gun_Shot)
     {
-        if (WeaponData.Gun_Shot)
+        MeshComp->PlayAnimation(ShotAnimation, false);
+        if (CanPlayWeaponAnimation(TPMeshComp, ShotAnimation))
         {
-            MeshComp->PlayAnimation(WeaponData.Gun_Shot, false);
-            TPMeshComp->PlayAnimation(WeaponData.Gun_Shot, false);
+            TPMeshComp->PlayAnimation(ShotAnimation, false);
         }
     }
-    else
+    if (WeaponData.bIsShotgun && WeaponData.ShotGun_Shot2)
     {
-        if (WeaponData.Gun_Shot)
-        {
-            if (!ShotGunFiredFirstShot)
-            {
-                MeshComp->PlayAnimation(WeaponData.Gun_Shot, false);
-                TPMeshComp->PlayAnimation(WeaponData.Gun_Shot, false);
-                ShotGunFiredFirstShot = true;
-            }
-            else
-            {
-                MeshComp->PlayAnimation(WeaponData.ShotGun_Shot2, false);
-                TPMeshComp->PlayAnimation(WeaponData.ShotGun_Shot2, false);
-                ShotGunFiredFirstShot = false;
-            }
-        }
+        bUseSecondShotgunAnimation = !bUseSecondShotgunAnimation;
     }
+
+    UNiagaraFunctionLibrary::SpawnSystemAttached(EjectedCasing, MagazineAttachment, FName("ejection_port"),
+        FVector::ZeroVector, FRotator(0.0f, 270.0f, 0.0f), EAttachLocation::SnapToTarget, true, true);
 
     if (AFPSCharacter* PlayerCharacter = Cast<AFPSCharacter>(GetOwner()))
     {
@@ -820,7 +687,7 @@ void AWeaponBase::PlayFireVFX()
             TargetMontage = PlayerCharacter->IsPlayerAiming() && WeaponData.FP_Player_ADS_Shot ? WeaponData.FP_Player_ADS_Shot : WeaponData.FP_Player_Shot;
             if (TargetMontage && PlayerCharacter->GetHandsMesh()->GetAnimInstance())
             {
-                AnimTime = PlayerCharacter->GetHandsMesh()->GetAnimInstance()->Montage_Play(TargetMontage, 1.0f);
+                PlayerCharacter->GetHandsMesh()->GetAnimInstance()->Montage_Play(TargetMontage, 1.0f);
             }
         }
         else
@@ -828,7 +695,6 @@ void AWeaponBase::PlayFireVFX()
             TargetMontage = PlayerCharacter->IsPlayerAiming() && WeaponData.TP_Player_ADS_Shot ? WeaponData.TP_Player_ADS_Shot : WeaponData.TP_Player_Shot;
             if (TargetMontage && PlayerCharacter->GetThirdPersonMesh()->GetAnimInstance())
             {
-                // We do not overwrite AnimTime for simulated proxies to avoid timer desync on the local client
                 PlayerCharacter->GetThirdPersonMesh()->GetAnimInstance()->Montage_Play(TargetMontage, 1.0f);
             }
         }
@@ -880,194 +746,276 @@ bool AWeaponBase::Multi_Fire_NoBullets_Validate()
 }
 void AWeaponBase::Multi_Fire_NoBullets_Implementation()
 {
-    AFPSCharacter* Char = Cast<AFPSCharacter>(GetOwner());
-    if (Char && Char->IsLocallyControlled() && !HasAuthority()) return; // Prevent double-VFX on predicting Client
     PlayNoBulletsVFX();
 }
 
 void AWeaponBase::PlayNoBulletsVFX()
 {
-    UGameplayStatics::PlaySoundAtLocation(GetWorld(), WeaponData.EmptyFireSound, MeshComp->GetSocketLocation(WeaponData.MuzzleLocation));
-    // Clearing the ShotDelay timer so that we don't have a constant ticking when the player has no ammo, just a single click
-    GetWorldTimerManager().ClearTimer(ShotDelay);
+    UGameplayStatics::PlaySoundAtLocation(GetWorld(), WeaponData.EmptyFireSound,
+        MeshComp->GetSocketLocation(WeaponData.MuzzleLocation));
 }
 
-void AWeaponBase::Recoil()
+void AWeaponBase::ApplyRecoil(AFPSCharacter& Character, bool bAiming)
 {
-    AFPSCharacter *PlayerCharacter = Cast<AFPSCharacter>(GetOwner());
-    AFPSCharacterController *CharacterController = Cast<AFPSCharacterController>(PlayerCharacter->GetController());
-
-    // Apply recoil by adding a pitch and yaw input to the character controller
-    if (WeaponData.bAutomaticFire && CharacterController && ShotsFired > 0 && IsValid(WeaponData.VerticalRecoilCurve) && IsValid(WeaponData.HorizontalRecoilCurve))
+    APlayerController* Controller = Cast<APlayerController>(Character.GetController());
+    if (!Controller)
     {
-        CharacterController->AddPitchInput(WeaponData.VerticalRecoilCurve->GetFloatValue(VerticalRecoilTimeline.GetPlaybackPosition()) * VerticalRecoilModifier);
-        CharacterController->AddYawInput(WeaponData.HorizontalRecoilCurve->GetFloatValue(HorizontalRecoilTimeline.GetPlaybackPosition()) * HorizontalRecoilModifier);
-    }
-    else if (CharacterController && ShotsFired <= 0 && IsValid(WeaponData.VerticalRecoilCurve) && IsValid(WeaponData.HorizontalRecoilCurve))
-    {
-        CharacterController->AddPitchInput(WeaponData.VerticalRecoilCurve->GetFloatValue(0) * VerticalRecoilModifier);
-        CharacterController->AddYawInput(WeaponData.HorizontalRecoilCurve->GetFloatValue(0) * HorizontalRecoilModifier);
+        return;
     }
 
-    ShotsFired += 1;
-    if (CharacterController)
+    const double Now = GetWorld()->GetTimeSeconds();
+    if (!bRecoilBurstActive)
     {
-        CharacterController->ClientStartCameraShake(WeaponData.RecoilCameraShake);
+        RecoilRecoveryTimeline.Stop();
+        ControlRotation = Controller->GetControlRotation();
+        BurstStartTime = Now;
+        bRecoilBurstActive = true;
+        bShouldRecover = true;
     }
-}
 
-bool AWeaponBase::Client_Recoil_Validate()
-{
-    return true;
-}
-
-void AWeaponBase::Client_Recoil_Implementation()
-{
-    Recoil();
-}
-
-void AWeaponBase::RecoilRecovery()
-{
-    // Plays the recovery timeline
-    if (bShouldRecover)
+    const float BurstSeconds = static_cast<float>(Now - BurstStartTime);
+    const float HipMultiplier = !bAiming && FMath::IsFinite(WeaponData.HipRecoilMultiplier)
+        ? FMath::Max(WeaponData.HipRecoilMultiplier, 0.0f) : 1.0f;
+    if (WeaponData.VerticalRecoilCurve)
     {
-        RecoilRecoveryTimeline.PlayFromStart();
+        Controller->AddPitchInput(WeaponData.VerticalRecoilCurve->GetFloatValue(BurstSeconds) *
+            VerticalRecoilModifier * HipMultiplier);
+    }
+    if (WeaponData.HorizontalRecoilCurve)
+    {
+        Controller->AddYawInput(WeaponData.HorizontalRecoilCurve->GetFloatValue(BurstSeconds) *
+            HorizontalRecoilModifier * HipMultiplier);
+    }
+    if (WeaponData.RecoilCameraShake)
+    {
+        Controller->ClientStartCameraShake(WeaponData.RecoilCameraShake);
     }
 }
 
-bool AWeaponBase::Client_RecoilRecovery_Validate()
+void AWeaponBase::CancelRecoilRecovery()
 {
-    return true;
+    bShouldRecover = false;
+    RecoilRecoveryTimeline.Stop();
 }
 
-void AWeaponBase::Client_RecoilRecovery_Implementation()
+bool AWeaponBase::CanBeginReload(bool bEmptyOnly) const
 {
-    RecoilRecovery();
+    const int32 LoadedAmmo = GeneralWeaponData.ClipSize;
+    const int32 Capacity = GeneralWeaponData.ClipCapacity;
+    const int32 AllowedAmmo = Capacity + (LoadedAmmo > 0 && WeaponData.bCanBeChambered ? 1 : 0);
+    return HasAuthority() && !bIsReloading && Capacity > 0 && LoadedAmmo < AllowedAmmo &&
+        (!bEmptyOnly || LoadedAmmo <= 0);
+}
+
+void AWeaponBase::BeginReload()
+{
+    bIsReloading = true;
+    bReloadStartedEmpty = GeneralWeaponData.ClipSize <= 0;
+    ++ActiveReloadId;
+    StopFire();
+
+    const UAnimMontage* Hands = bReloadStartedEmpty ? WeaponData.FP_EmptyPlayerReload : WeaponData.FP_PlayerReload;
+    const UAnimMontage* ThirdPerson = bReloadStartedEmpty ? WeaponData.TP_EmptyPlayerReload : WeaponData.TP_PlayerReload;
+    const UAnimSequenceBase* WeaponAnimation = Cast<UAnimSequenceBase>(
+        bReloadStartedEmpty ? WeaponData.EmptyWeaponReload : WeaponData.WeaponReload);
+    const float Duration = Hands ? Hands->GetPlayLength() : ThirdPerson ? ThirdPerson->GetPlayLength()
+        : WeaponAnimation ? WeaponAnimation->GetPlayLength() : 2.0f;
+    GetWorldTimerManager().SetTimer(ReloadingDelay, this, &AWeaponBase::UpdateAmmo,
+        FMath::Max(0.01f, Duration), false);
+    Multi_StartReload(ActiveReloadId, bReloadStartedEmpty);
 }
 
 void AWeaponBase::CancelReload()
 {
-	SetSecondaryMagazineVisible(false);
-
-	if (bIsReloading)
-	{
-		bIsReloading = false;
-		GetWorldTimerManager().ClearTimer(ReloadingDelay);
-		bCanFire = true;
-		
-		if (MeshComp && MeshComp->GetAnimInstance()) MeshComp->GetAnimInstance()->StopAllMontages(0.0f);
-		if (TPMeshComp && TPMeshComp->GetAnimInstance()) TPMeshComp->GetAnimInstance()->StopAllMontages(0.0f);
-	}
-}
-
-bool AWeaponBase::Reload()
-{
-    if (!bCanReload)
+    if (!bIsReloading)
     {
-        return false;
+        return;
     }
-    // Changing the maximum ammunition based on if the weapon can hold a bullet in the chamber
-    int Value = 0;
-    if (WeaponData.bCanBeChambered)
+    if (HasAuthority())
     {
-        Value = 1;
-    }
-
-    // Casting to the character controller (which stores all the ammunition and health variables)
-    AFPSCharacter *PlayerCharacter = Cast<AFPSCharacter>(GetOwner());
-    if (!PlayerCharacter) return false;
-
-    if (!bIsReloading && (GeneralWeaponData.ClipSize < (GeneralWeaponData.ClipCapacity + Value)))
-    {
-        Multi_Reload();
-        UAnimMontage* TargetMontage = nullptr;
-        bool bIsEmpty = GeneralWeaponData.ClipSize <= 0;
-
-        if (PlayerCharacter && PlayerCharacter->IsLocallyControlled())
-        {
-            TargetMontage = bIsEmpty ? WeaponData.FP_EmptyPlayerReload : WeaponData.FP_PlayerReload;
-        }
-        else
-        {
-            TargetMontage = bIsEmpty ? WeaponData.TP_EmptyPlayerReload : WeaponData.TP_PlayerReload;
-        }
-
-        if (TargetMontage)
-        {
-            AnimTime = TargetMontage->GetPlayLength();
-        }
-        else
-        {
-            AnimTime = 2.0f;
-        }
-
-        if (bShowDebug)
-        {
-            GEngine->AddOnScreenDebugMessage(-1, 2.0f, FColor::Red, "Reload", true);
-        }
-
-        bCanFire = false;
-        bIsReloading = true;
-
-        GetWorldTimerManager().SetTimer(ReloadingDelay, this, &AWeaponBase::UpdateAmmo, AnimTime, false, AnimTime);
-    }
-    return true;
-}
-
-bool AWeaponBase::Multi_Reload_Validate()
-{
-    return true;
-}
-
-void AWeaponBase::Multi_Reload_Implementation()
-{
-    bCanFire = false;
-	bIsReloading = true;
-
-    AFPSCharacter *PlayerCharacter = Cast<AFPSCharacter>(GetOwner());
-    if (!PlayerCharacter) return;
-
-    bool bIsEmpty = GeneralWeaponData.ClipSize <= 0;
-
-    if (bIsEmpty && WeaponData.EmptyWeaponReload)
-    {
-        // Force the base weapon mesh to play the animation.
-        // The b_gun_mag bone will move, carrying the attached Magazine mesh with it.
-        MeshComp->PlayAnimation(WeaponData.EmptyWeaponReload, false);
-        TPMeshComp->PlayAnimation(WeaponData.EmptyWeaponReload, false);
-    }
-    else if (!bIsEmpty && WeaponData.WeaponReload)
-    {
-        MeshComp->PlayAnimation(WeaponData.WeaponReload, false);
-        TPMeshComp->PlayAnimation(WeaponData.WeaponReload, false);
-    }
-
-    if (PlayerCharacter->IsLocallyControlled())
-    {
-        UAnimMontage* TargetMontage = bIsEmpty ? WeaponData.FP_EmptyPlayerReload : WeaponData.FP_PlayerReload;
-        if (TargetMontage && PlayerCharacter->GetHandsMesh()->GetAnimInstance())
-        {
-            PlayerCharacter->GetHandsMesh()->GetAnimInstance()->Montage_Play(TargetMontage, 1.0f);
-
-            FOnMontageEnded EndDelegate;
-            EndDelegate.BindUObject(this, &AWeaponBase::OnLocalReloadEnded);
-            PlayerCharacter->GetHandsMesh()->GetAnimInstance()->Montage_SetEndDelegate(EndDelegate, TargetMontage);
-        }
+        GetWorldTimerManager().ClearTimer(ReloadingDelay);
+        Multi_EndReload(ActiveReloadId, bReloadStartedEmpty, false, GeneralWeaponData.ClipSize);
     }
     else
     {
-        UAnimMontage* TargetMontage = bIsEmpty ? WeaponData.TP_EmptyPlayerReload : WeaponData.TP_PlayerReload;
-        if (TargetMontage && PlayerCharacter->GetThirdPersonMesh()->GetAnimInstance())
+        Multi_EndReload_Implementation(ActiveReloadId, bReloadStartedEmpty, false, 0);
+    }
+}
+
+void AWeaponBase::Multi_StartReload_Implementation(uint32 ReloadId, bool bEmpty)
+{
+    AFPSCharacter* Character = Cast<AFPSCharacter>(GetOwner());
+    if (!Character || ReloadId < ActiveReloadId)
+    {
+        return;
+    }
+
+    ActiveReloadId = ReloadId;
+    bIsReloading = true;
+    bReloadStartedEmpty = bEmpty;
+    StopFire();
+    // The reload multicast and the owner's swap-finish RPC use different actor channels.
+    bReloadAnimationsDeferred = !HasAuthority() && Character->IsLocallyControlled() &&
+        !Character->IsCurrentWeaponReady(this);
+    if (!bReloadAnimationsDeferred)
+    {
+        PlayReloadAnimations(*Character, bEmpty);
+    }
+}
+
+void AWeaponBase::PlayDeferredReloadAnimations(AFPSCharacter& Character)
+{
+    if (bReloadAnimationsDeferred && bIsReloading && Character.IsCurrentWeaponReady(this))
+    {
+        bReloadAnimationsDeferred = false;
+        PlayReloadAnimations(Character, bReloadStartedEmpty);
+    }
+}
+
+void AWeaponBase::PlayReloadAnimations(AFPSCharacter& Character, bool bEmpty)
+{
+    UAnimationAsset* WeaponAnimation = bEmpty ? WeaponData.EmptyWeaponReload : WeaponData.WeaponReload;
+    if (WeaponAnimation)
+    {
+        MeshComp->PlayAnimation(WeaponAnimation, false);
+        if (CanPlayWeaponAnimation(TPMeshComp, WeaponAnimation))
         {
-            PlayerCharacter->GetThirdPersonMesh()->GetAnimInstance()->Montage_Play(TargetMontage, 1.0f);
+            TPMeshComp->PlayAnimation(WeaponAnimation, false);
         }
     }
+
+    USkeletalMeshComponent* CharacterMesh = Character.IsLocallyControlled()
+        ? Character.GetHandsMesh() : Character.GetThirdPersonMesh();
+    UAnimMontage* Montage = Character.IsLocallyControlled()
+        ? (bEmpty ? WeaponData.FP_EmptyPlayerReload : WeaponData.FP_PlayerReload)
+        : (bEmpty ? WeaponData.TP_EmptyPlayerReload : WeaponData.TP_PlayerReload);
+    if (UAnimInstance* AnimInstance = CharacterMesh->GetAnimInstance(); AnimInstance && Montage)
+    {
+        AnimInstance->Montage_Play(Montage);
+    }
+}
+
+void AWeaponBase::StopReloadAnimations(AFPSCharacter& Character)
+{
+    const bool bLocal = Character.IsLocallyControlled();
+    USkeletalMeshComponent* CharacterMesh = bLocal ? Character.GetHandsMesh() : Character.GetThirdPersonMesh();
+    UAnimMontage* Montage = bLocal
+        ? (bReloadStartedEmpty ? WeaponData.FP_EmptyPlayerReload : WeaponData.FP_PlayerReload)
+        : (bReloadStartedEmpty ? WeaponData.TP_EmptyPlayerReload : WeaponData.TP_PlayerReload);
+    if (UAnimInstance* AnimInstance = CharacterMesh->GetAnimInstance(); AnimInstance && Montage)
+    {
+        AnimInstance->Montage_Stop(0.1f, Montage);
+    }
+}
+
+void AWeaponBase::Multi_EndReload_Implementation(uint32 ReloadId, bool bEmpty, bool bCompleted, int32 LoadedAmmo)
+{
+    if (ReloadId != ActiveReloadId || bEmpty != bReloadStartedEmpty || !bIsReloading)
+    {
+        return;
+    }
+
+    bIsReloading = false;
+    const bool bHadReloadAnimations = !bReloadAnimationsDeferred;
+    bReloadAnimationsDeferred = false;
+    AFPSCharacter* Character = Cast<AFPSCharacter>(GetOwner());
+    if (Character && !bCompleted && bHadReloadAnimations)
+    {
+        StopReloadAnimations(*Character);
+    }
+
+    ResetWeaponMeshPoseToIdle();
+
+    if (bCompleted && Character && Character->IsLocallyControlled())
+    {
+        if (!HasAuthority())
+        {
+            LastOwnerReloadCommit = ReloadId;
+            PredictedClipSize = LoadedAmmo;
+        }
+        Character->OnWeaponReloadCompleted(this);
+    }
+}
+
+bool AWeaponBase::ConfigureThirdPersonMuzzleSocket(const USkeletalMesh* FirstPersonMesh, USkeletalMesh* ThirdPersonMesh)
+{
+#if WITH_EDITOR
+    if (!FirstPersonMesh || !ThirdPersonMesh || FirstPersonMesh->GetSkeleton() == ThirdPersonMesh->GetSkeleton())
+    {
+        return false;
+    }
+
+    const FName MuzzleName(TEXT("MuzzleSocket"));
+    const FName GripName(TEXT("Grip"));
+    const USkeletalMeshSocket* SourceSocket = FirstPersonMesh->FindSocket(MuzzleName);
+    const FReferenceSkeleton& FirstPersonRef = FirstPersonMesh->GetRefSkeleton();
+    const FReferenceSkeleton& ThirdPersonRef = ThirdPersonMesh->GetRefSkeleton();
+    if (!SourceSocket || SourceSocket->BoneName != GripName ||
+        FirstPersonRef.GetNum() == 0 || FirstPersonRef.GetBoneName(0) != GripName ||
+        ThirdPersonRef.GetNum() != 1 || ThirdPersonRef.GetBoneName(0) != GripName)
+    {
+        return false;
+    }
+
+    const FTransform SourceLocal(SourceSocket->RelativeRotation, SourceSocket->RelativeLocation, SourceSocket->RelativeScale);
+    const FTransform HalfTurn(FRotator(0.0, 180.0, 0.0));
+    const FTransform TargetComponent = SourceLocal * FirstPersonRef.GetRefBonePose()[0] * HalfTurn;
+    const FTransform TargetLocal = TargetComponent.GetRelativeTransform(ThirdPersonRef.GetRefBonePose()[0]);
+
+    USkeletalMeshSocket* TargetSocket = ThirdPersonMesh->FindSocket(MuzzleName);
+    ThirdPersonMesh->Modify();
+    if (!TargetSocket)
+    {
+        TargetSocket = NewObject<USkeletalMeshSocket>(ThirdPersonMesh, NAME_None, RF_Transactional);
+        TargetSocket->SocketName = MuzzleName;
+        TargetSocket->BoneName = GripName;
+        ThirdPersonMesh->AddSocket(TargetSocket, true);
+    }
+
+    TargetSocket->Modify();
+    TargetSocket->BoneName = GripName;
+    TargetSocket->RelativeLocation = TargetLocal.GetTranslation();
+    TargetSocket->RelativeRotation = TargetLocal.Rotator();
+    TargetSocket->RelativeScale = TargetLocal.GetScale3D();
+    ThirdPersonMesh->MarkPackageDirty();
+    return true;
+#else
+    return false;
+#endif
+}
+
+void AWeaponBase::ResetWeaponMeshPoseToIdle()
+{
+    for (USkeletalMeshComponent* WeaponMesh : {MeshComp, TPMeshComp})
+    {
+        if (UAnimInstance* AnimInstance = WeaponMesh->GetAnimInstance())
+        {
+            AnimInstance->Montage_Stop(0.0f);
+        }
+
+        if (CanPlayWeaponAnimation(WeaponMesh, WeaponData.WeaponIdle))
+        {
+            WeaponMesh->PlayAnimation(WeaponData.WeaponIdle, false);
+            WeaponMesh->SetPosition(0.0f, false);
+        }
+        else if (WeaponMesh->GetAnimationMode() == EAnimationMode::AnimationSingleNode)
+        {
+            WeaponMesh->Stop();
+            WeaponMesh->SetAnimation(nullptr);
+        }
+        WeaponMesh->RefreshBoneTransforms();
+    }
+    SetSecondaryMagazineVisible(false);
 }
 
 void AWeaponBase::Multi_SwapWeaponAnim_Implementation()
 {
     if (AFPSCharacter *FPSCharacter = Cast<AFPSCharacter>(GetOwner()))
     {
+        if (!HasAuthority() && FPSCharacter->IsLocallyControlled())
+        {
+            return;
+        }
         if (FPSCharacter->IsLocallyControlled() && GetStaticWeaponData()->FP_WeaponEquip)
         {
             if (FPSCharacter->GetHandsMesh()->GetAnimInstance())
@@ -1102,49 +1050,22 @@ void AWeaponBase::Multi_UnequipWeaponAnim_Implementation()
 
 void AWeaponBase::UpdateAmmo()
 {
-    SetSecondaryMagazineVisible(false);
-
-    if (bShowDebug)
+    AFPSCharacter* Character = Cast<AFPSCharacter>(GetOwner());
+    if (!HasAuthority() || !bIsReloading)
     {
-        GEngine->AddOnScreenDebugMessage(-1, 2.0f, FColor::Red, "UpdateAmmo", true);
+        return;
+    }
+    if (!Character || !Character->IsCurrentWeaponReady(this) || !Character->CanCommitWeaponReload())
+    {
+        CancelReload();
+        return;
     }
 
-    AFPSCharacter *PlayerCharacter = Cast<AFPSCharacter>(GetOwner());
-
-    int Value = 0;
-    if (GeneralWeaponData.ClipSize > 0 && WeaponData.bCanBeChambered)
-    {
-        Value = 1;
-        if (bShowDebug) GEngine->AddOnScreenDebugMessage(-1, 2.0f, FColor::Green, "Value = 1", true);
-    }
-
-    GeneralWeaponData.ClipSize = GeneralWeaponData.ClipCapacity + Value;
-
-    if (bShowDebug)
-    {
-        GEngine->AddOnScreenDebugMessage(-1, 2.0f, FColor::Blue, FString::FromInt(GeneralWeaponData.ClipSize), true);
-    }
-
-    // Resetting bIsReloading and allowing the player to fire the gun again
-    bIsReloading = false;
-
-    // Lift the sprint restriction on the character's owning Client
-    if (PlayerCharacter)
-    {
-        PlayerCharacter->Client_CompleteReload();
-    }
-
-    // Making sure the player cannot fire if sliding
-    if (!(PlayerCharacter->GetMovementState() == EMovementState::State_Slide))
-    {
-        EnableFire();
-    }
-
-    // Setting weapon animation after reload
-    MeshComp->PlayAnimation(WeaponData.WeaponIdle, false);
-    TPMeshComp->PlayAnimation(WeaponData.WeaponIdle, false);
-
-    bIsWeaponReadyToFire = true;
+    GeneralWeaponData.ClipSize = GeneralWeaponData.ClipCapacity +
+        (!bReloadStartedEmpty && WeaponData.bCanBeChambered ? 1 : 0);
+    GeneralWeaponData.CompletedReloadId = ActiveReloadId;
+    ForceNetUpdate();
+    Multi_EndReload(ActiveReloadId, bReloadStartedEmpty, true, GeneralWeaponData.ClipSize);
 }
 
 // Called every frame
@@ -1152,8 +1073,6 @@ void AWeaponBase::Tick(float DeltaTime)
 {
     Super::Tick(DeltaTime);
 
-    VerticalRecoilTimeline.TickTimeline(DeltaTime);
-    HorizontalRecoilTimeline.TickTimeline(DeltaTime);
     RecoilRecoveryTimeline.TickTimeline(DeltaTime);
 
     // Ensure consistent attachment for both Client and Server, fixing initialization race conditions
@@ -1169,50 +1088,23 @@ void AWeaponBase::Tick(float DeltaTime)
         }
     }
 
-    if (bShowDebug)
+}
+
+void AWeaponBase::HandleRecoveryProgress(float Value)
+{
+    const AFPSCharacter* Character = Cast<AFPSCharacter>(GetOwner());
+    if (!Character || !Character->IsLocallyControlled())
     {
-        GEngine->AddOnScreenDebugMessage(-1, DeltaTime, FColor::Green, bHasFiredRecently ? TEXT("Has fired recently") : TEXT("Has not fired recently"));
-        GEngine->AddOnScreenDebugMessage(-1, DeltaTime, FColor::Green, bCanFire ? TEXT("Can Fire") : TEXT("Can not Fire"));
-        GEngine->AddOnScreenDebugMessage(-1, DeltaTime, FColor::Green, bIsWeaponReadyToFire ? TEXT("Weapon is ready to fire") : TEXT("Weapon is not ready to fire"));
+        return;
     }
-}
-
-// Recovering the player's recoil to the pre-fired position
-void AWeaponBase::HandleRecoveryProgress(float Value) const
-{
-    // Getting a reference to the Character Controller
-    AFPSCharacter *PlayerCharacter = Cast<AFPSCharacter>(GetOwner());
-    AFPSCharacterController *CharacterController = Cast<AFPSCharacterController>(PlayerCharacter->GetController());
-
-    // Calculating the new control rotation by interpolating between current and target
-    const FRotator NewControlRotation = FMath::Lerp(CharacterController->GetControlRotation(), ControlRotation, Value);
-
-    CharacterController->SetControlRotation(NewControlRotation);
-}
-
-bool AWeaponBase::Client_HandleRecoveryProgress_Validate(float Value) const
-{
-    return true;
-}
-
-void AWeaponBase::Client_HandleRecoveryProgress_Implementation(float Value) const
-{
-    HandleRecoveryProgress(Value);
-}
-
-void AWeaponBase::OnLocalReloadEnded(UAnimMontage* Montage, bool bInterrupted)
-{
-    if (bInterrupted)
+    if (AController* Controller = Character->GetController())
     {
-        CancelReload();
-        if (!HasAuthority())
+        if (bCaptureRecoveryStart)
         {
-            Server_CancelReload();
+            RecoveryStartRotation = Controller->GetControlRotation();
+            bCaptureRecoveryStart = false;
         }
+        const FRotator Delta = (ControlRotation - RecoveryStartRotation).GetNormalized();
+        Controller->SetControlRotation(RecoveryStartRotation + Delta * FMath::Clamp(Value, 0.0f, 1.0f));
     }
-}
-
-void AWeaponBase::Server_CancelReload_Implementation()
-{
-    CancelReload();
 }

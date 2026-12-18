@@ -22,6 +22,8 @@ class UBlendSpace;
 class USoundCue;
 class UPhysicalMaterial;
 class UDataTable;
+class UCurveFloat;
+class AFPSCharacter;
 
 /** Enumerator holding the 4 types of ammunition that weapons can use (used as part of the FSingleWeaponParams struct)
  * and to keep track of the total ammo the player has (ammoMap) */
@@ -104,6 +106,9 @@ struct FRuntimeWeaponData
 	/** The amount of ammunition currently in the magazine */
 	UPROPERTY(BlueprintReadOnly, Category = "Weapon Data")
 	int ClipSize;
+
+	UPROPERTY()
+	uint32 CompletedReloadId = 0;
 
 	/** Enumerator holding the 4 possible ammo types defined above */
 	UPROPERTY(BlueprintReadOnly, Category = "Weapon Data")
@@ -385,6 +390,32 @@ struct FStaticWeaponData : public FTableRowBase
 	/** unmodified damage values of this weapon */
 	UPROPERTY(EditDefaultsOnly, Category = "Required")
 	float BaseDamage;
+	/** Falloff multiplier by hitscan distance in centimeters. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Damage")
+	UCurveFloat* DamageFalloffCurve = nullptr;
+
+	/** Cone half-angle in degrees. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spread")
+	float HipFireSpreadAngle = 2.5f;
+
+	/** Cone half-angle in degrees. Zero keeps the shot on the aim axis. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spread")
+	float ADSSpreadAngle = 0.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spread")
+	float HipRecoilMultiplier = 1.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement")
+	float WalkSpeedMultiplier = 1.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement")
+	float SprintSpeedMultiplier = 1.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement")
+	float ADSWalkSpeedMultiplier = 1.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Movement")
+	float ADSCrouchSpeedMultiplier = 1.0f;
 
 	/** multiplier to be applied when the player hits an enemy's head bone */
 	UPROPERTY(EditDefaultsOnly, Category = "Required")
@@ -691,9 +722,6 @@ class FPSCORE_API AWeaponBase : public AActor
 	GENERATED_BODY()
 
 public:
-	/** Returns the Current Animation Delay Active */
-	FTimerHandle &GetAnimationWaitDelay() { return AnimationWaitDelay; }
-
 	/** Returns the runtime weapon data of the weapon */
 	FRuntimeWeaponData *GetRuntimeWeaponData() { return &GeneralWeaponData; }
 
@@ -704,11 +732,12 @@ public:
 
 	/** Returns a reference to the static weapon data of the weapon */
 	FStaticWeaponData *GetStaticWeaponData() { return &WeaponData; }
+	const FStaticWeaponData* GetStaticWeaponData() const { return &WeaponData; }
 
 	/** Updates the weapon's static weapon data
 	 *	@param NewWeaponData The weapon's new static weapon data
 	 */
-	void SetStaticWeaponData(const FStaticWeaponData NewWeaponData) { WeaponData = NewWeaponData; }
+	void SetStaticWeaponData(const FStaticWeaponData& NewWeaponData);
 
 	/** Starts firing the gun (sets the timer for automatic fire) */
 	void StartFire(FVector CameraLocation, FRotator CameraRotation);
@@ -716,48 +745,23 @@ public:
 	/** Stops the timer that allows for automatic fire */
 	void StopFire();
 
-	bool Reload();
-
 	void CancelReload();
+	bool IsAutomatic() const { return WeaponData.bAutomaticFire; }
+	int32 GetLoadedAmmo() const;
+	void CancelRecoilRecovery();
 
 	UFUNCTION(BlueprintCallable, Category = "Weapon Base")
+	void ResetWeaponMeshPoseToIdle();
+
+	UFUNCTION(BlueprintCallable, Category = "Weapon|Editor", meta = (DevelopmentOnly))
+	static bool ConfigureThirdPersonMuzzleSocket(const USkeletalMesh* FirstPersonMesh, USkeletalMesh* ThirdPersonMesh);
 	void SetSecondaryMagazineVisible(bool bVisible);
-
-	UFUNCTION()
-	void OnLocalReloadEnded(UAnimMontage* Montage, bool bInterrupted);
-
-	UFUNCTION(Server, Reliable)
-	void Server_CancelReload();
 
 	/** Spawns the weapons attachments and applies their data/modifications to the weapon's statistics */
 	void SpawnAttachments();
 
-	/** Whether the weapon can fire or not */
-	bool CanFire() const { return bCanFire; }
-
-	/** Update the weapon's ability to fire
-	 *	@param bNewFire The new state of the weapon's ability to fire
-	 */
-	void SetCanFire(const bool bNewFire) { bCanFire = bNewFire; }
-
-	/** Update the weapon's ability to reload
-	 *	@param bNewReload The new state of the weapon's ability to reload
-	 */
-	void SetCanReload(const bool bNewReload) { bCanReload = bNewReload; }
-
 	/** Whether the weapon is currently in it's reload state */
 	bool IsReloading() const { return bIsReloading; }
-
-	/** Update the weapon's reload state */
-	void SetIsReloading(const bool bNewReloading) { bIsReloading = bNewReloading; }
-	
-	/** Update the weapon's recovery behaviour
-	 *	@param bNewShouldRecover Whether the weapon should recover from recoil or not
-	 */
-	void SetShouldRecover(const bool bNewShouldRecover) { bShouldRecover = bNewShouldRecover; }
-
-	/** A reference to the recoil recovery timeline */
-	FTimeline *GetRecoilRecoveryTimeline() { return &RecoilRecoveryTimeline; }
 
 	/** A reference to the key name of the Weapon Data datatable */
 	FString GetDataTableNameRef() const { return DataTableNameRef; }
@@ -799,12 +803,6 @@ public:
 	/** Returns the vertical camera offset for this weapon instance */
 	UFUNCTION(BlueprintCallable, Category = "Weapon Base")
 	float GetVerticalCameraOffset() const { return VerticalCameraOffset; }
-
-	/** RPC of the stop fire function */
-	UFUNCTION(Client, Reliable, WithValidation)
-	void Client_StopFire();
-	bool Client_StopFire_Validate();
-	void Client_StopFire_Implementation();
 
 	/** The main skeletal mesh - holds the weapon model */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Components", meta = (AllowPrivateAccess = "true"))
@@ -860,35 +858,11 @@ protected:
 
 	void PlayNoBulletsVFX();
 
-	/** Multicast of the Reload function */
-	UFUNCTION(NetMulticast, Reliable, WithValidation)
-	void Multi_Reload();
-	bool Multi_Reload_Validate();
-	void Multi_Reload_Implementation();
+	UFUNCTION(NetMulticast, Reliable)
+	void Multi_StartReload(uint32 ReloadId, bool bEmpty);
 
-	/** RPC of the StartRecoil function */
-	UFUNCTION(Client, Reliable, WithValidation)
-	void Client_StartRecoil();
-	bool Client_StartRecoil_Validate();
-	void Client_StartRecoil_Implementation();
-
-	/** RPC of the Recoil function */
-	UFUNCTION(Client, Reliable, WithValidation)
-	void Client_Recoil();
-	bool Client_Recoil_Validate();
-	void Client_Recoil_Implementation();
-
-	/** RPC of the RecoilRecovery function */
-	UFUNCTION(Client, Reliable, WithValidation)
-	void Client_RecoilRecovery();
-	bool Client_RecoilRecovery_Validate();
-	void Client_RecoilRecovery_Implementation();
-
-	/** RPC of the RecoilRecovery function */
-	UFUNCTION(Client, Reliable, WithValidation)
-	void Client_HandleRecoveryProgress(float Value) const;
-	bool Client_HandleRecoveryProgress_Validate(float Value) const;
-	void Client_HandleRecoveryProgress_Implementation(float Value) const;
+	UFUNCTION(NetMulticast, Reliable)
+	void Multi_EndReload(uint32 ReloadId, bool bEmpty, bool bCompleted, int32 LoadedAmmo);
 
 	/** The skeletal mesh used to hold the current barrel attachment */
 	UPROPERTY(BlueprintReadOnly, Category = "Components")
@@ -924,33 +898,22 @@ private:
 	/** Sets default values for this actor's properties */
 	AWeaponBase();
 
-	/** Spawns the line trace that deals damage and applies sound/visual effects */
-	void Fire(FVector CameraLocation, FRotator CameraRotation);
+	friend class AFPSCharacter;
 
-	/** Applies recoil to the player controller */
-	void Recoil();
-
-	/** Updates ammunition values (we do this after the animation has finished for cleaner UI updates and to prevent the player from being able to switch weapons to skip the reload animation) */
-	void UpdateAmmo();
-
-	/** Allows the player to fire again */
-	void EnableFire();
-
-	/** Sets the weapon to be allowed to fire */
-	void ReadyToFire();
-
-	/** Begins applying recoil to the weapon */
-	void StartRecoil();
-
-	/** Callback function for the automatic fire timer */
+	bool Fire(const FVector& CameraLocation, const FRotator& CameraRotation);
+	void ApplyRecoil(AFPSCharacter& Character, bool bAiming);
 	void AutomaticFireTimerCallback();
-	
-	/** Initiates the recoil function */
-	void RecoilRecovery();
+	void ScheduleNextAutomaticShot();
 
-	/** Interpolates the player back to their initial view vector */
+	bool CanBeginReload(bool bEmptyOnly) const;
+	void BeginReload();
+	void UpdateAmmo();
+	void PlayReloadAnimations(AFPSCharacter& Character, bool bEmpty);
+	void PlayDeferredReloadAnimations(AFPSCharacter& Character);
+	void StopReloadAnimations(AFPSCharacter& Character);
+
 	UFUNCTION()
-	void HandleRecoveryProgress(float Value) const;
+	void HandleRecoveryProgress(float Value);
 
 	/** Called when the game starts or when spawned */
 	virtual void BeginPlay() override;
@@ -958,7 +921,7 @@ private:
 	/** Called every frame */
 	virtual void Tick(float DeltaTime) override;
 
-	bool ShotGunFiredFirstShot = false;
+	bool bUseSecondShotgunAnimation = false;
 
 #pragma endregion
 
@@ -1005,112 +968,42 @@ private:
 	FRuntimeWeaponData GeneralWeaponData;
 
 	UFUNCTION()
-	void OnRep_GeneralWeaponData();
+	void OnRep_GeneralWeaponData(const FRuntimeWeaponData& PreviousData);
 
-	/** collision parameters for spawning the line trace */
-	FCollisionQueryParams QueryParams;
-
-	/** Trace results */
-	FVector EndPoint;
-	FVector TraceDirection;
-	FVector TraceEnd;
-
-	/** Determines if the player can fire */
-	bool bCanFire = true;
-
-	/** Determines if the player can reload */
-	bool bCanReload = true;
-
-	/** Keeps track of whether the weapon is being reloaded */
 	bool bIsReloading = false;
-
-	/** Keeps track of whether the weapon has been recently fired - used to prevent rapid manual fire */
-	bool bHasFiredRecently = false;
-
-	/** Keeps track of whether the weapon has cycled a shot and is ready to fire a new one */
-	bool bIsWeaponReadyToFire = true;
+	bool bReloadAnimationsDeferred = false;
+	bool bReloadStartedEmpty = false;
+	uint32 ActiveReloadId = 0;
+	uint32 LastOwnerReloadCommit = 0;
+	int32 PredictedClipSize = INDEX_NONE;
+	double NextShotTime = 0.0;
+	double ShotAnimationEndTime = 0.0;
 
 	/** The sum of the modifications the attachments make to damage */
-	float DamageModifier;
+	float DamageModifier = 0.0f;
+	float PelletPitchModifier = 0.0f;
+	float PelletYawModifier = 0.0f;
 
-	/** The sum of the modifications the attachments make to pitch */
-	float WeaponPitchModifier;
+	UPROPERTY()
+	FStaticWeaponData BaseWeaponData;
 
-	/** The sum of the modifications the attachments make to yaw */
-	float WeaponYawModifier;
-
-	/** Reference to the data stored in the weapon DataTable */
+	UPROPERTY()
 	FStaticWeaponData WeaponData;
 
-	/** Reference to the data stored in the attachment DataTable */
-	FAttachmentData *AttachmentData;
-
-	/** The override for the weapon socket, in the case that we have a barrel attachment */
-	FName SocketOverride;
-
-	/** The override for the particle system socket, in the case that we have a barrel attachment */
-	FName ParticleSocketOverride;
-
-	/** Keeps track of the starting position of the line trace */
-	FVector TraceStart;
-
-	/** keeps track of the starting rotation of the line trace (required for calculating the trace end point) */
-	FRotator TraceStartRotation;
-
-	/** hit result variable set when a line trace is spawned */
-	FHitResult Hit;
-
-	/** internal variable used to keep track of the final damage value after modifications */
-	float FinalDamage;
-
-	/** The timer that handles automatic fire */
 	FTimerHandle ShotDelay;
-
-	/** The timer that is used when we need to wait for an animation to finish before being able to fire again */
-	FTimerHandle AnimationWaitDelay;
-
-	/** The timer used to keep track of how long a reloading animation takes and only assigning variables */
 	FTimerHandle ReloadingDelay;
-
-	/** The timer used to keep track of whether to  */
-	FTimerHandle SpamFirePreventionDelay;
-
-	/** The curve for vertical recoil (set from WeaponData) */
-	UPROPERTY()
-	UCurveFloat *VerticalRecoilCurve;
-
-	/** The timeline for vertical recoil (generated from the curve) */
-	FTimeline VerticalRecoilTimeline;
-
-	/** The curve for horizontal recoil (set from WeaponData) */
-	UPROPERTY()
-	UCurveFloat *HorizontalRecoilCurve;
-
-	/** The timeline for horizontal recoil (generated from the curve) */
-	FTimeline HorizontalRecoilTimeline;
-
-	/** The timeline for recover (set from the curve) */
+	double BurstStartTime = 0.0;
+	bool bRecoilBurstActive = false;
+	bool bShouldRecover = false;
+	bool bCaptureRecoveryStart = false;
 	FTimeline RecoilRecoveryTimeline;
-
-	/** A value to temporarily cache the player's control rotation so that we can return to it */
 	FRotator ControlRotation;
+	FRotator RecoveryStartRotation;
 
-	/** Keeping track of whether we should do a recoil recovery after finishing firing or not */
-	bool bShouldRecover;
-
-	/** Used in recoil to make sure the first shot has properly applied recoil */
-	int ShotsFired;
-
-	/** The base multiplier for vertical recoil, modified by attachments */
 	float VerticalRecoilModifier = 1.0f;
-
-	/** The base multiplier for horizontal recoil, modified by attachments */
 	float HorizontalRecoilModifier = 1.0f;
 
 	/** Animation */
-
-	/** Value used to keep track of the length of animations for timers */
-	float AnimTime;
 
 	/** The offset given to the camera in order to align the gun sights */
 	UPROPERTY()

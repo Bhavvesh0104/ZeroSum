@@ -24,59 +24,63 @@ UInventoryComponent::UInventoryComponent()
 	bPerformingWeaponSwap = false;
 }
 
+void UInventoryComponent::ForceCurrentWeapon(AWeaponBase* NewWeapon)
+{
+    GetWorld()->GetTimerManager().ClearTimer(WeaponSwapTimerHandle);
+    PredictedEquipWeapon.Reset();
+    if (IsValid(CurrentWeapon) && CurrentWeapon != NewWeapon)
+    {
+        CurrentWeapon->ResetWeaponMeshPoseToIdle();
+    }
+    CurrentWeapon = NewWeapon;
+}
+
 // Swapping weapons with the scroll wheel
 void UInventoryComponent::SwapToPrimary() { LocalSwap(0); }
 void UInventoryComponent::SwapToSecondary() { LocalSwap(1); }
 
 void UInventoryComponent::LocalSwap(int SlotId)
 {
-	if (CurrentWeaponSlot == SlotId || bPerformingWeaponSwap) return;
-	
-	// Allow Client to request swap even if weapon isn't mapped locally yet (fixes frozen Client)
-	if (GetOwner()->HasAuthority() && !EquippedWeapons.Contains(SlotId)) return;
+    if (CurrentWeaponSlot == SlotId || bPerformingWeaponSwap ||
+        SlotId < 0 || SlotId >= NumberOfWeaponSlots)
+    {
+        return;
+    }
+    if (GetOwner()->HasAuthority())
+    {
+        SwapWeapon(SlotId);
+        return;
+    }
 
-	bPerformingWeaponSwap = true;
-	TargetWeaponSlot = SlotId;
-	float UnequipTime = 0.2f;
+    bPerformingWeaponSwap = true;
+    TargetWeaponSlot = SlotId;
+    float UnequipTime = 0.2f;
+    if (AFPSCharacter* Player = Cast<AFPSCharacter>(GetOwner()))
+    {
+        Player->CancelWeaponActionsForSwap(CurrentWeapon);
+        if (CurrentWeapon)
+        {
+            UAnimInstance* AnimInstance = Player->GetHandsMesh()->GetAnimInstance();
+            UAnimMontage* Montage = CurrentWeapon->GetStaticWeaponData()->FP_WeaponUnequip;
+            if (AnimInstance && Montage)
+            {
+                AnimInstance->Montage_Play(Montage);
+                UnequipTime = FMath::Max(0.1f, Montage->GetPlayLength() - (Montage->BlendOut.GetBlendTime() + 0.08f));
+            }
+        }
+    }
 
-	if (CurrentWeapon)
-	{
-		CurrentWeapon->CancelReload();
-		CurrentWeapon->StopFire();
-		CurrentWeapon->SetCanFire(false);
-		CurrentWeapon->Client_StopFire();
-
-		AFPSCharacter* Player = Cast<AFPSCharacter>(GetOwner());
-		if (Player && Player->IsLocallyControlled())
-		{
-			if (UAnimInstance* AnimInst = Player->GetHandsMesh()->GetAnimInstance())
-			{
-				if (UAnimMontage* UnequipMontage = CurrentWeapon->GetStaticWeaponData()->FP_WeaponUnequip)
-				{
-					AnimInst->Montage_Play(UnequipMontage, 1.0f);
-					UnequipTime = FMath::Max(0.1f, UnequipMontage->GetPlayLength() - (UnequipMontage->BlendOut.GetBlendTime() + 0.08f));
-				}
-			}
-		}
-	}
-
-	if (GetOwner()->HasAuthority())
-	{
-		SwapWeapon(SlotId);
-	}
-	else
-	{
-		Server_SwapWeapon(SlotId);
-		// Client strictly predicts the unequip delay
-		GetWorld()->GetTimerManager().ClearTimer(WeaponSwapTimerHandle);
-		FTimerDelegate TimerDelegate = FTimerDelegate::CreateUObject(this, &UInventoryComponent::UnequipReturn);
-		GetWorld()->GetTimerManager().SetTimer(WeaponSwapTimerHandle, TimerDelegate, UnequipTime, false);
-	}
+    Server_SwapWeapon(SlotId);
+    GetWorld()->GetTimerManager().SetTimer(WeaponSwapTimerHandle, this, &UInventoryComponent::UnequipReturn,
+        UnequipTime, false);
 }
 
 void UInventoryComponent::Server_UpdateTargetWeaponSlot_Implementation(const int SlotId)
 {
-	TargetWeaponSlot = SlotId;
+    if (bPerformingWeaponSwap && !bEquippingWeapon && EquippedWeapons.Contains(SlotId))
+    {
+        TargetWeaponSlot = SlotId;
+    }
 }
 
 void UInventoryComponent::ScrollWeapon(const FInputActionValue &Value)
@@ -94,7 +98,7 @@ void UInventoryComponent::ScrollWeapon(const FInputActionValue &Value)
 		if (CurrentWeaponSlot == 0) NewID = NumberOfWeaponSlots - 1;
 	}
 
-	if (bPerformingWeaponSwap && WeaponSwapBehaviour == EWeaponSwapBehaviour::UseNewValue)
+	if (bPerformingWeaponSwap && !bEquippingWeapon && WeaponSwapBehaviour == EWeaponSwapBehaviour::UseNewValue)
 	{
 		TargetWeaponSlot = NewID;
 		if (!GetOwner()->HasAuthority()) Server_UpdateTargetWeaponSlot(NewID);
@@ -138,31 +142,42 @@ void UInventoryComponent::Server_SwapWeapon_Implementation(const int SlotId)
 
 void UInventoryComponent::SwapWeapon(const int SlotId)
 {
-	if (!GetOwner()->HasAuthority()) return;
-	if (!EquippedWeapons.Contains(SlotId)) return;
+    AFPSCharacter* Player = Cast<AFPSCharacter>(GetOwner());
+    if (!Player || !Player->HasAuthority() || bPerformingWeaponSwap)
+    {
+        return;
+    }
+    if (!IsValid(EquippedWeapons.FindRef(SlotId)) || CurrentWeaponSlot == SlotId)
+    {
+        if (!Player->IsLocallyControlled())
+        {
+            Player->Client_CompleteWeaponSwap(CurrentWeaponSlot, CurrentWeapon);
+            Player->Client_FinishWeaponSwap(CurrentWeapon);
+        }
+        return;
+    }
 
-	bPerformingWeaponSwap = true;
-	TargetWeaponSlot = SlotId;
-	float UnequipTime = 0.2f;
+    bPerformingWeaponSwap = true;
+    TargetWeaponSlot = SlotId;
+    float UnequipTime = 0.2f;
+    Player->CancelWeaponActionsForSwap(CurrentWeapon);
 
-	if (CurrentWeapon)
-	{
-		CurrentWeapon->CancelReload();
-		CurrentWeapon->StopFire();
-		CurrentWeapon->SetCanFire(false);
-		CurrentWeapon->Client_StopFire();
+    if (CurrentWeapon)
+    {
+        CurrentWeapon->Multi_UnequipWeaponAnim();
+        if (UAnimMontage* Montage = CurrentWeapon->GetStaticWeaponData()->FP_WeaponUnequip)
+        {
+            if (UAnimInstance* AnimInstance = Player->GetHandsMesh()->GetAnimInstance();
+                Player->IsLocallyControlled() && AnimInstance)
+            {
+                AnimInstance->Montage_Play(Montage);
+            }
+            UnequipTime = FMath::Max(0.1f, Montage->GetPlayLength() - (Montage->BlendOut.GetBlendTime() + 0.08f));
+        }
+    }
 
-		CurrentWeapon->Multi_UnequipWeaponAnim();
-
-		if (UAnimMontage* UnequipMontage = CurrentWeapon->GetStaticWeaponData()->FP_WeaponUnequip)
-		{
-			UnequipTime = FMath::Max(0.1f, UnequipMontage->GetPlayLength() - (UnequipMontage->BlendOut.GetBlendTime() + 0.08f));
-		}
-	}
-
-	GetWorld()->GetTimerManager().ClearTimer(WeaponSwapTimerHandle);
-	FTimerDelegate TimerDelegate = FTimerDelegate::CreateUObject(this, &UInventoryComponent::UnequipReturn);
-	GetWorld()->GetTimerManager().SetTimer(WeaponSwapTimerHandle, TimerDelegate, UnequipTime, false);
+    GetWorld()->GetTimerManager().SetTimer(WeaponSwapTimerHandle, this, &UInventoryComponent::UnequipReturn,
+        UnequipTime, false);
 }
 
 void UInventoryComponent::SpawnWeapon(TSubclassOf<AWeaponBase> NewWeapon, const int InventoryPosition)
@@ -174,8 +189,10 @@ void UInventoryComponent::SpawnWeapon(TSubclassOf<AWeaponBase> NewWeapon, const 
 	{
 		if (CurrentWeapon == EquippedWeapons[InventoryPosition])
 		{
+			CurrentPlayer->CancelWeaponActionsForSwap(CurrentWeapon);
 			CurrentWeapon = nullptr;
 			CurrentWeaponSlot = -1;
+			CurrentPlayer->RefreshWeaponMovementProfile();
 		}
 		
 		EquippedWeapons[InventoryPosition]->Destroy();
@@ -201,20 +218,23 @@ void UInventoryComponent::SpawnWeapon(TSubclassOf<AWeaponBase> NewWeapon, const 
 void UInventoryComponent::UpdateWeapon(AWeaponBase *SpawnedWeapon, const int InventoryPosition, bool bPlayAnim)
 {
 	AFPSCharacter *CurrentPlayer = Cast<AFPSCharacter>(GetOwner());
-	if (CurrentPlayer == this->GetOwner())
+	if (CurrentPlayer)
 	{
 		if (CurrentWeapon)
 		{
 			CurrentWeapon->PrimaryActorTick.bCanEverTick = false;
 			CurrentWeapon->SetActorHiddenInGame(true);
-			CurrentWeapon->Client_StopFire();
+			CurrentPlayer->CancelWeaponActionsForSwap(CurrentWeapon);
+			CurrentWeapon->ResetWeaponMeshPoseToIdle();
 		}
 
-		CurrentWeapon = EquippedWeapons[InventoryPosition];
+		CurrentWeapon = SpawnedWeapon;
 		CurrentWeaponSlot = InventoryPosition;
+		CurrentPlayer->RefreshWeaponMovementProfile();
 
 		if (CurrentWeapon)
 		{
+			CurrentWeapon->ResetWeaponMeshPoseToIdle();
 			CurrentWeapon->PrimaryActorTick.bCanEverTick = true;
 			CurrentWeapon->SetActorHiddenInGame(false);
 
@@ -228,7 +248,6 @@ void UInventoryComponent::UpdateWeapon(AWeaponBase *SpawnedWeapon, const int Inv
 				{
 					CurrentPlayer->GetThirdPersonMesh()->GetAnimInstance()->Montage_Play(CurrentWeapon->GetStaticWeaponData()->TP_WeaponEquip, 1.0f);
 				}
-				CurrentPlayer->UpdateMovementState(CurrentPlayer->GetMovementState());
 			}
 		}
 	}
@@ -263,71 +282,84 @@ void UInventoryComponent::Inspect()
 
 void UInventoryComponent::UnequipReturn()
 {
-	if (CurrentWeapon)
-	{
-		CurrentWeapon->PrimaryActorTick.bCanEverTick = false;
-		CurrentWeapon->SetActorHiddenInGame(true);
-	}
+    bEquippingWeapon = true;
+    if (CurrentWeapon)
+    {
+        CurrentWeapon->ResetWeaponMeshPoseToIdle();
+        CurrentWeapon->SetActorHiddenInGame(true);
+    }
 
-	CurrentWeaponSlot = TargetWeaponSlot;
-	// Safely retrieve weapon or assign null if Client has not mapped it via replication yet
-	CurrentWeapon = EquippedWeapons.FindRef(TargetWeaponSlot);
+    CurrentWeaponSlot = TargetWeaponSlot;
+    CurrentWeapon = EquippedWeapons.FindRef(TargetWeaponSlot);
+    float EquipTime = 0.2f;
 
-	float EquipTime = 0.2f;
+    if (AFPSCharacter* Player = Cast<AFPSCharacter>(GetOwner()))
+    {
+        if (CurrentWeapon)
+        {
+            CurrentWeapon->ResetWeaponMeshPoseToIdle();
+            CurrentWeapon->SetActorHiddenInGame(false);
+            CurrentWeapon->SetTPAttachment();
+            if (UAnimMontage* EquipMontage = CurrentWeapon->GetStaticWeaponData()->FP_WeaponEquip)
+            {
+                EquipTime = EquipMontage->GetPlayLength();
+                if (Player->IsLocallyControlled() && !Player->HasAuthority())
+                {
+                    if (UAnimInstance* AnimInstance = Player->GetHandsMesh()->GetAnimInstance())
+                    {
+                        AnimInstance->Montage_Play(EquipMontage);
+                        PredictedEquipWeapon = CurrentWeapon;
+                    }
+                }
+            }
 
-	if (CurrentWeapon)
-	{
-		CurrentWeapon->PrimaryActorTick.bCanEverTick = true;
-		CurrentWeapon->SetActorHiddenInGame(false);
-		CurrentWeapon->SetTPAttachment();
+            if (Player->HasAuthority())
+            {
+                CurrentWeapon->Multi_SwapWeaponAnim();
+            }
+        }
 
-		if (CurrentWeapon->GetStaticWeaponData()->FP_WeaponEquip)
-		{
-			EquipTime = CurrentWeapon->GetStaticWeaponData()->FP_WeaponEquip->GetPlayLength();
-		}
+        if (Player->HasAuthority())
+        {
+            Player->RefreshWeaponMovementProfile();
+            if (!Player->IsLocallyControlled())
+            {
+                Player->Client_CompleteWeaponSwap(CurrentWeaponSlot, CurrentWeapon);
+            }
+        }
+    }
 
-		if (AFPSCharacter* Player = Cast<AFPSCharacter>(GetOwner()))
-		{
-			Player->UpdateMovementState(Player->GetMovementState());
-
-			if (Player->IsLocallyControlled())
-			{
-				if (UAnimInstance* AnimInst = Player->GetHandsMesh()->GetAnimInstance())
-				{
-					if (UAnimMontage* EquipMontage = CurrentWeapon->GetStaticWeaponData()->FP_WeaponEquip)
-					{
-						AnimInst->Montage_Play(EquipMontage, 1.0f);
-					}
-				}
-			}
-		}
-	}
-
-	GetWorld()->GetTimerManager().ClearTimer(WeaponSwapTimerHandle);
-	FTimerDelegate TimerDelegate = FTimerDelegate::CreateUObject(this, &UInventoryComponent::EquipReturn);
-	GetWorld()->GetTimerManager().SetTimer(WeaponSwapTimerHandle, TimerDelegate, EquipTime, false);
+    if (GetOwner()->HasAuthority())
+    {
+        GetWorld()->GetTimerManager().SetTimer(WeaponSwapTimerHandle, this, &UInventoryComponent::EquipReturn,
+            FMath::Max(0.01f, EquipTime), false);
+    }
 }
 
 void UInventoryComponent::EquipReturn()
 {
-	bPerformingWeaponSwap = false;
+    if (!GetOwner()->HasAuthority())
+    {
+        return;
+    }
 
-	if (AFPSCharacter* Player = Cast<AFPSCharacter>(GetOwner()))
-	{
-		if (CurrentWeapon)
-		{
-			CurrentWeapon->SetCanFire(Player->CanFireInCurrentState());
-		}
-
-		if (Player->IsLocallyControlled())
-		{
-			Player->ResumeFireInput();
-		}
-		else
-		{
-			Player->Client_FinishWeaponSwap();
-		}
-	}
+    SetPerformingWeaponSwap(false);
+    if (AFPSCharacter* Player = Cast<AFPSCharacter>(GetOwner()))
+    {
+        Player->RefreshWeaponMovementProfile();
+        if (!Player->IsLocallyControlled())
+        {
+            Player->Client_FinishWeaponSwap(CurrentWeapon);
+        }
+        if (IsValid(CurrentWeapon) && CurrentWeapon->GetLoadedAmmo() == 0)
+        {
+            Player->TryBeginReload(CurrentWeapon, EReloadReason::AutomaticEmpty);
+        }
+        if (Player->IsLocallyControlled())
+        {
+            Player->ResumeFireInput();
+        }
+    }
 }
 
 void UInventoryComponent::SetupInputComponent(UEnhancedInputComponent *PlayerInputComponent)
@@ -363,35 +395,33 @@ void UInventoryComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& 
     DOREPLIFETIME(UInventoryComponent, CurrentWeapon);
 }
 
-void UInventoryComponent::OnRep_CurrentWeapon()
+void UInventoryComponent::OnRep_CurrentWeapon(AWeaponBase* PreviousWeapon)
 {
+    if (IsValid(PreviousWeapon) && PreviousWeapon != CurrentWeapon)
+    {
+        PreviousWeapon->ResetWeaponMeshPoseToIdle();
+        PreviousWeapon->SetActorHiddenInGame(true);
+    }
+
+    AFPSCharacter* Player = Cast<AFPSCharacter>(GetOwner());
+    if (!Player)
+    {
+        return;
+    }
+
     if (CurrentWeapon)
     {
-        EquippedWeapons.Add(CurrentWeaponSlot, CurrentWeapon);
-
-        CurrentWeapon->PrimaryActorTick.bCanEverTick = true;
+        if (!CurrentWeapon->IsReloading())
+        {
+            CurrentWeapon->ResetWeaponMeshPoseToIdle();
+        }
         CurrentWeapon->SetActorHiddenInGame(false);
         CurrentWeapon->SetTPAttachment();
-
-        AFPSCharacter* CurrentPlayer = Cast<AFPSCharacter>(GetOwner());
-        if (CurrentPlayer)
+        if (Player->IsLocallyControlled() && !bPerformingWeaponSwap)
         {
-            if (!CurrentPlayer->IsLocallyControlled())
-            {
-                if (CurrentWeapon->GetStaticWeaponData()->TP_WeaponEquip && CurrentPlayer->GetThirdPersonMesh()->GetAnimInstance())
-                {
-                    CurrentPlayer->GetThirdPersonMesh()->GetAnimInstance()->Montage_Play(CurrentWeapon->GetStaticWeaponData()->TP_WeaponEquip, 1.0f);
-                }
-            }
-            else 
-            {
-                // If the local swap dropped CurrentWeapon to null waiting for this RPC, play the Equip anim now
-                if (CurrentWeapon->GetStaticWeaponData()->FP_WeaponEquip && CurrentPlayer->GetHandsMesh()->GetAnimInstance())
-                {
-                    CurrentPlayer->GetHandsMesh()->GetAnimInstance()->Montage_Play(CurrentWeapon->GetStaticWeaponData()->FP_WeaponEquip, 1.0f);
-                }
-            }
-            CurrentPlayer->UpdateMovementState(CurrentPlayer->GetMovementState());
+            EquippedWeapons.Add(CurrentWeaponSlot, CurrentWeapon);
         }
     }
+
+    Player->RefreshWeaponMovementProfile();
 }

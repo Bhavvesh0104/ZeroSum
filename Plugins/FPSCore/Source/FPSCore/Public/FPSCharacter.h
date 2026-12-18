@@ -20,6 +20,7 @@ class AWeaponBase;
 class UAnimMontage;
 class UCurveFloat;
 class UBlendSpace;
+class UFPSMovementComponent;
 
 /** Movement state enumerator holding all possible movement states */
 UENUM(BlueprintType)
@@ -55,8 +56,22 @@ struct FMovementVariables
 	float GroundFriction = 8.0f;
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "Movement Variables")
-	float MaxWalkSpeed;
+	float MaxWalkSpeed = 0.0f;
 };
+
+USTRUCT()
+struct FFPSMovementProfile
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	TObjectPtr<AWeaponBase> Weapon = nullptr;
+
+	UPROPERTY()
+	uint32 Revision = 0;
+};
+
+enum class EReloadReason : uint8 { Manual, AutomaticEmpty };
 
 UCLASS()
 class FPSCORE_API AFPSCharacter : public ACharacter
@@ -98,7 +113,7 @@ public:
 
 	/** Returns whether the player is currently aiming or not */
 	UFUNCTION(BlueprintPure, Category = "FPS Character")
-	bool IsPlayerAiming() const { return bIsAiming; }
+	bool IsPlayerAiming() const;
 
 	/** Returns whether the player wants to fire */
 	UFUNCTION(BlueprintPure, Category = "FPS Character")
@@ -187,12 +202,17 @@ public:
 	 */
 	void UpdateMovementState(EMovementState NewMovementState);
 
-	/** Called by the weapon system when a reload finishes to lift movement restrictions */
-	UFUNCTION(Client, Reliable)
-	void Client_CompleteReload();
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 
-	// Triggers Fire if the input key is currently held
-	void ResumeFireInput() { if (bWantsToFire) Fire(); }
+	bool IsCurrentWeaponReady(const AWeaponBase* Weapon) const;
+	bool CanUseWeaponForFire(const AWeaponBase* Weapon) const;
+	FVector GetWeaponViewOrigin() const;
+	bool CanCommitWeaponReload() const;
+	bool TryBeginReload(AWeaponBase* ExpectedWeapon, EReloadReason Reason);
+	void OnWeaponReloadCompleted(AWeaponBase* Weapon);
+	void CancelWeaponActionsForSwap(AWeaponBase* Weapon);
+	void ResumeFireInput();
+	void RefreshWeaponMovementProfile();
 
 	// Updates local weapon visual state and plays the equip montage on the client
 	UFUNCTION(Client, Reliable)
@@ -200,7 +220,7 @@ public:
 
 	// Unlocks weapon swap state and restores firing permissions on the client
 	UFUNCTION(Client, Reliable)
-	void Client_FinishWeaponSwap();
+	void Client_FinishWeaponSwap(AWeaponBase* ExpectedWeapon);
 
 protected:
 	/** Calling Fire Function */
@@ -212,58 +232,33 @@ protected:
 	/** Calling Reload Function */
 	void Reload();
 
-	/** Calling RPC of firing function */
 	UFUNCTION(Server, Reliable, WithValidation)
-	void Server_Fire(FVector CameraLocation, FRotator CameraRotation);
-	bool Server_Fire_Validate(FVector CameraLocation, FRotator CameraRotation);
-	void Server_Fire_Implementation(FVector CameraLocation, FRotator CameraRotation);
+	void Server_Fire(AWeaponBase* ExpectedWeapon, FRotator Aim, bool bAimPressed);
+	bool Server_Fire_Validate(AWeaponBase* ExpectedWeapon, FRotator Aim, bool bAimPressed);
+	void Server_Fire_Implementation(AWeaponBase* ExpectedWeapon, FRotator Aim, bool bAimPressed);
 
-	/** Calling RPC of firing function */
-	UFUNCTION(Server, Reliable, WithValidation)
+	UFUNCTION(Server, Reliable)
 	void Server_StopFire();
-	bool Server_StopFire_Validate();
-	void Server_StopFire_Implementation();
-
-	/** Calling RPC of reloading function */
-	UFUNCTION(Server, Reliable, WithValidation)
-	void Server_Reload();
-	bool Server_Reload_Validate();
-	void Server_Reload_Implementation();
-
-	UFUNCTION(NetMultiCast, Reliable)
-	void Multi_UpdateMovementState(EMovementState NewMovementState);
-	void Multi_UpdateMovementState_Implementation(EMovementState NewMovementState);
 
 	UFUNCTION(Server, Reliable)
-	void Server_UpdateMovementState(EMovementState NewMovementState);
-	void Server_UpdateMovementState_Implementation(EMovementState NewMovementState);
+	void Server_Reload(AWeaponBase* ExpectedWeapon);
 
 	UFUNCTION(Server, Reliable)
-	void Server_Vault(const FTransform TargetTransform);
-	void Server_Vault_Implementation(const FTransform TargetTransform);
+	void Server_Vault();
 
-	UFUNCTION(NetMultiCast, Reliable)
+	UFUNCTION(NetMulticast, Reliable)
 	void Multi_Vault(const FTransform TargetTransform);
 	void Multi_Vault_Implementation(const FTransform TargetTransform);
 
 	UFUNCTION(Server, Reliable)
-	void Server_VaultTimelineTick(const float DeltaTime);
-	void Server_VaultTimelineTick_Implementation(const float DeltaTime);
+	void Server_RequestSlide(bool bStart);
 
-	UFUNCTION(NetMultiCast, Reliable)
-	void Multi_VaultTimelineTick(const float DeltaTime);
-	void Multi_VaultTimelineTick_Implementation(const float DeltaTime);
+	UFUNCTION(Client, Reliable)
+	void Client_RejectSlide();
 
-	UFUNCTION(Server, Reliable, WithValidation)
-	void Server_SlideAnim();
-	bool Server_SlideAnim_Validate();
-	void Server_SlideAnim_Implementation();
-
-	UFUNCTION(NetMultiCast, Reliable)
+	UFUNCTION(NetMulticast, Reliable)
 	void Multi_SlideAnim();
 	void Multi_SlideAnim_Implementation();
-
-	void EnableWeaponFire();
 
 	/** Pivot component for independent pitch rotation */
     UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Components")
@@ -325,7 +320,24 @@ private:
 #pragma region FUNCTIONS
 
 	/** Sets default values for this character's properties */
-	AFPSCharacter();
+	AFPSCharacter(const FObjectInitializer& ObjectInitializer);
+
+	friend class UFPSMovementComponent;
+
+	void ApplyMovementTuning(EMovementState State);
+	void UpdateMovementCapsule(EMovementState State, float DeltaSeconds);
+	uint8 GetMovementInputFlags() const;
+	void ApplyServerMovementIntent(uint8 Flags);
+	EMovementState ResolveMovementState(uint8 Flags, const FVector& MoveAcceleration,
+		EMovementState PriorState, bool bReloading) const;
+	float GetWeaponMovementSpeed(EMovementState State, bool bAim, const AWeaponBase* Weapon, float DefaultSpeed) const;
+	AWeaponBase* SelectServerMovementProfile(uint32 ObservedRevision);
+	void RefreshAimState();
+	void TryFireCurrentWeapon();
+	void RetryEmptyReload();
+
+	UFUNCTION()
+	void OnRep_MovementState();
 
 	/** Called when the game starts or when spawned */
 	virtual void BeginPlay() override;
@@ -342,7 +354,6 @@ private:
 	 *	@param bToWalk Whether to transition into a sprint state
 	 */
 	void StopCrouch();
-	;
 
 	/** Exits the character from the slide state if they are sliding and updates bHoldingCrouch */
 	void ReleaseCrouch();
@@ -373,11 +384,8 @@ private:
 	/** Checks the angle of the floor to determine slide behaviour */
 	void CheckGroundAngle(float DeltaTime);
 
-	/** Checks the relative angle that the player is moving in (forwards/backwards/left/right) to determine if they can sprint */
-	float CheckRelativeMovementAngle(float DeltaTime) const;
-
 	/** Trace above the player to make sure we have enough space to stand up */
-	bool HasSpaceToStandUp();
+	bool HasSpaceToStandUp() const;
 
 	/** Ticks the timeline */
 	UFUNCTION()
@@ -487,8 +495,22 @@ private:
 #pragma region INTERNAL_VARIABLES
 
 	/** Enumerator holding the 5 possible movement states defined by EMovementState */
+	UPROPERTY(ReplicatedUsing = OnRep_MovementState)
+	EMovementState MovementState = EMovementState::State_Idle;
+
+	UPROPERTY(Replicated)
+	FFPSMovementProfile MovementProfile;
+
 	UPROPERTY()
-	EMovementState MovementState;
+	FFPSMovementProfile PreviousMovementProfile;
+
+	double MovementProfileAckDeadline = 0.0;
+	bool bWaitingForMovementProfileAck = false;
+
+	UPROPERTY()
+	TObjectPtr<AWeaponBase> PendingEmptyReload = nullptr;
+
+	FTimerHandle PendingReloadTimer;
 
 	/** The timeline for vaulting (generated from the curve) */
 	UPROPERTY()
@@ -496,8 +518,6 @@ private:
 
 	/** Hit results for various line traces */
 	FHitResult FootstepHit;
-
-	FHitResult StandUpHit;
 
 	FHitResult VaultHit;
 
@@ -508,24 +528,20 @@ private:
 	FHitResult AngleHit;
 
 	/** Whether the player is holding down the aim down sights button */
-	bool bWantsToAim;
+	bool bWantsToAim = false;
 
 	/** Whether the player is holding down the fire button */
 	bool bWantsToFire = false;
 
-	/** Whether the player is holding down the sprint key */
-	bool bWantsToSprint;
-
-	bool bHoldingSprint;
-
-	bool bRestrictingSprint = false;
-	bool bAngleRestrictsSprint = false;
+	bool bHoldingSprint = false;
+	bool bWantsCrouchedMovement = false;
 
 	/** Whether we should display a crosshair or not */
 	bool bShowCrosshair;
 
 	/** Whether the player is actually aiming down sights */
-	bool bIsAiming;
+	UPROPERTY(Replicated)
+	bool bIsAiming = false;
 
 	/** Whether we are currently vaulting or not */
 	bool bIsVaulting = false;
@@ -538,6 +554,7 @@ private:
 
 	/** Whether the player wants to slide (is holding the crouch/slide key, but not on the ground) */
 	bool bWantsToSlide = false;
+	double AirSlideIntentDeadline = 0.0;
 
 	/** Whether the character is walking */
 	bool bIsWalking;
@@ -609,10 +626,6 @@ private:
 	/** A reference to the player's Health Component */
 	UPROPERTY()
 	UHealthComponent *HealthComponent;
-
-	FTimerHandle WaitForAnim;
-
-	FTimerHandle ActiveTimer;
 
 #pragma endregion
 

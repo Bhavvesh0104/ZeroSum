@@ -2,6 +2,9 @@
 
 #include "FPSCharacter.h"
 #include "DrawDebugHelpers.h"
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
+#include "Curves/CurveFloat.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "FPSCharacterController.h"
@@ -9,6 +12,8 @@
 #include "Camera/CameraComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/InventoryComponent.h"
+#include "Components/FPSMovementComponent.h"
+#include "Net/UnrealNetwork.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/TimelineComponent.h"
 #include "Engine/Engine.h"
@@ -23,7 +28,8 @@
 #include "Kismet/KismetMathLibrary.h"
 
 // Sets default values
-AFPSCharacter::AFPSCharacter()
+AFPSCharacter::AFPSCharacter(const FObjectInitializer& ObjectInitializer)
+    : Super(ObjectInitializer.SetDefaultSubobjectClass<UFPSMovementComponent>(ACharacter::CharacterMovementComponentName))
 {
     // Set this character to call Tick() every frame.  You can turn this off to improve performance if you don't need it.
     PrimaryActorTick.bCanEverTick = true;
@@ -64,7 +70,6 @@ AFPSCharacter::AFPSCharacter()
     ShadowMesh->bRenderInDepthPass = true;
     ShadowMesh->AttachToComponent(GetCapsuleComponent(), FAttachmentTransformRules::KeepRelativeTransform);
 
-    DefaultCapsuleHalfHeight = GetCapsuleComponent()->GetScaledCapsuleHalfHeight(); // setting the default height of the capsule
 }
 
 // Called when the game starts or when spawned
@@ -77,18 +82,11 @@ void AFPSCharacter::BeginPlay()
         SetOwner(PlayerController);
     }
 
-    if (MovementDataMap.Contains(EMovementState::State_Sprint))
-    {
-        GetCharacterMovement()->MaxWalkSpeed = MovementDataMap[EMovementState::State_Sprint].MaxWalkSpeed;
-        UpdateMovementState(EMovementState::State_Idle);
-    }
-    else
-    {
-        UE_LOG(LogProfilingDebugging, Error, TEXT("Set up data in MovementDataMap! BeginPlay"));
-    }
+    ApplyMovementTuning(MovementState);
 
     // Capture the starting Z-height of the Pivot (e.g. 64.0) 
     DefaultCameraOffset = PivotComponent->GetRelativeLocation().Z;
+    CurrentCameraOffset = DefaultCameraOffset;
 
     // Binding a timeline to our vaulting curve
     if (VaultTimelineCurve)
@@ -104,7 +102,7 @@ void AFPSCharacter::BeginPlay()
         HealthComponent = HealthComp;
     }
 
-    // Updating the crouched Camera height based on the crouched capsule half height
+    DefaultCapsuleHalfHeight = GetCapsuleComponent()->GetUnscaledCapsuleHalfHeight();
     CrouchedCameraHeightDelta = CrouchedCapsuleHalfHeight - DefaultCapsuleHalfHeight;
 
     if (UInventoryComponent *InventoryComp = FindComponentByClass<UInventoryComponent>())
@@ -113,6 +111,7 @@ void AFPSCharacter::BeginPlay()
         if (AWeaponBase *CurrentWeapon = InventoryComponent->GetCurrentWeapon())
         {
             CurrentWeapon->SetTPAttachment();
+            RefreshWeaponMovementProfile();
         }
     }
 }
@@ -147,33 +146,12 @@ void AFPSCharacter::Jump()
     }
 }
 
-void AFPSCharacter::Move(const FInputActionValue &Value)
+void AFPSCharacter::Move(const FInputActionValue& Value)
 {
-    // Storing movement vectors for animation manipulation
     ForwardMovement = Value[1];
     RightMovement = Value[0];
-
-    // Moving the player
-    if (Value.GetMagnitude() != 0.0f)
-    {
-        AddMovementInput(GetActorForwardVector(), Value[1]);
-        AddMovementInput(GetActorRightVector(), Value[0]);
-        if (!bHoldingCrouch)
-        {
-            if (bHoldingSprint && !bRestrictingSprint && !bAngleRestrictsSprint)
-            {
-                UpdateMovementState(EMovementState::State_Sprint);
-            }
-            else
-            {
-                UpdateMovementState(EMovementState::State_Walk);
-            }
-        }
-    }
-    else
-    {
-        UpdateMovementState(EMovementState::State_Idle);
-    }
+    AddMovementInput(GetActorForwardVector(), ForwardMovement);
+    AddMovementInput(GetActorRightVector(), RightMovement);
 }
 
 void AFPSCharacter::Look(const FInputActionValue &Value)
@@ -190,9 +168,7 @@ void AFPSCharacter::Look(const FInputActionValue &Value)
     {
         if (Value.GetMagnitude() != 0.0f && InventoryComponent->GetCurrentWeapon())
         {
-            // If movement is detected and we have a current weapon, make sure we don't recover the recoil
-            InventoryComponent->GetCurrentWeapon()->SetShouldRecover(false);
-            InventoryComponent->GetCurrentWeapon()->GetRecoilRecoveryTimeline()->Stop();
+            InventoryComponent->GetCurrentWeapon()->CancelRecoilRecovery();
         }
     }
 }
@@ -200,146 +176,142 @@ void AFPSCharacter::Look(const FInputActionValue &Value)
 void AFPSCharacter::ToggleCrouch()
 {
     bHoldingCrouch = true;
+    if (MovementState == EMovementState::State_Crouch && bCrouchIsToggle)
+    {
+        StopCrouch();
+        return;
+    }
+
+    bWantsCrouchedMovement = true;
     if (GetCharacterMovement()->IsMovingOnGround())
     {
-        float ForwardVelocity = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
-        
-        if (MovementState == EMovementState::State_Crouch)
-        {
-            StopCrouch();
-        }
-        // Strictly enforce forward-biased sliding to maintain tactical momentum
-        else if (MovementState == EMovementState::State_Sprint && !bPerformedSlide && bCanSlide && (ForwardVelocity > MovementDataMap[EMovementState::State_Walk].MaxWalkSpeed * 0.8f))
+        const float ForwardSpeed = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
+        const float WalkSpeed = GetWeaponMovementSpeed(EMovementState::State_Walk, false,
+            MovementProfile.Weapon.Get(), GetCharacterMovement()->MaxWalkSpeed);
+        if (MovementState == EMovementState::State_Sprint && !bPerformedSlide &&
+            bCanSlide && ForwardSpeed > WalkSpeed * 0.8f)
         {
             StartSlide();
-        }
-        else
-        {
-            UpdateMovementState(EMovementState::State_Crouch);
         }
     }
     else if (!bPerformedSlide)
     {
-        // If we are in the air and have not performed a slide yet
         bWantsToSlide = true;
     }
 }
 
 void AFPSCharacter::ReleaseCrouch()
 {
+    const bool bHadSlide = bPerformedSlide || MovementState == EMovementState::State_Slide;
     bHoldingCrouch = false;
     bPerformedSlide = false;
-    float ForwardVelocity = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
-    float RightVelocity = FVector::DotProduct(GetVelocity(), GetActorRightVector());
+    bWantsToSlide = false;
+    if (bHadSlide && !HasAuthority())
+    {
+        Server_RequestSlide(false);
+    }
     if (MovementState == EMovementState::State_Slide)
     {
+        bWantsCrouchedMovement = false;
         StopSlide();
     }
     else if (!bCrouchIsToggle)
     {
-        if (MovementState == EMovementState::State_Walk)
-        {
-            return;
-        }
-        else if (ForwardVelocity != 0 || RightVelocity != 0)
-        {
-            if (bHoldingSprint && !bRestrictingSprint && !bAngleRestrictsSprint) 
-            { 
-                UpdateMovementState(EMovementState::State_Sprint); 
-            }
-            else 
-            { 
-                UpdateMovementState(EMovementState::State_Walk); 
-            }
-        }
-        else
-        {
-            UpdateMovementState(EMovementState::State_Idle);
-        }
+        StopCrouch();
     }
 }
 
 void AFPSCharacter::StopCrouch()
 {
-    if ((MovementState == EMovementState::State_Crouch || MovementState == EMovementState::State_Slide) && HasSpaceToStandUp())
-    {
-        if (bHoldingSprint && !bRestrictingSprint && !bAngleRestrictsSprint)
-        {
-            UpdateMovementState(EMovementState::State_Sprint);
-        }
-        else
-        {
-            UpdateMovementState(EMovementState::State_Walk);
-        }
-    }
+    bWantsCrouchedMovement = false;
 }
 
 void AFPSCharacter::StartSprint()
 {
     bHoldingSprint = true;
-    if (!HasSpaceToStandUp() || bRestrictingSprint || bAngleRestrictsSprint)
-    {
-        return;
-    }
-    bPerformedSlide = false;
-    UpdateMovementState(EMovementState::State_Sprint);
-    bWantsToSprint = true;
 }
 
 void AFPSCharacter::StopSprint()
 {
-    float ForwardVelocity = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
-    float RightVelocity = FVector::DotProduct(GetVelocity(), GetActorRightVector());
     bHoldingSprint = false;
-    
-    if (bHoldingCrouch)
-    {
-        UpdateMovementState(EMovementState::State_Crouch);
-    }
-    else if (ForwardVelocity != 0 || RightVelocity != 0)
-    {
-        UpdateMovementState(EMovementState::State_Walk);
-    }
-    else
-    {
-        UpdateMovementState(EMovementState::State_Idle);
-    }
-    bWantsToSprint = false;
 }
 
 void AFPSCharacter::StartSlide()
 {
-    bIsSliding = true;
-    bPerformedSlide = true;
-    UpdateMovementState(EMovementState::State_Slide);
-    
-    // Play locally for instant client responsiveness
-    Multi_SlideAnim();
-    
-    // Explicitly route the animation request to the Server
-    if (!HasAuthority())
+    if (MovementState == EMovementState::State_Slide)
     {
-        Server_SlideAnim();
+        return;
     }
 
-    GetWorldTimerManager().SetTimer(SlideStop, this, &AFPSCharacter::StopSlide, SlideTime, false, SlideTime);
-    GetWorldTimerManager().SetTimer(SlideTimeOutHandler, this, &AFPSCharacter::TimeOutSlide, SlideTimeOut, false, SlideTimeOut);
+    bPerformedSlide = true;
     bCanSlide = false;
+    UpdateMovementState(EMovementState::State_Slide);
+
+    if (HasAuthority())
+    {
+        Multi_SlideAnim();
+    }
+    else
+    {
+        Multi_SlideAnim_Implementation();
+        Server_RequestSlide(true);
+    }
+
+    GetWorldTimerManager().SetTimer(SlideStop, this, &AFPSCharacter::StopSlide, SlideTime, false);
+    GetWorldTimerManager().SetTimer(SlideTimeOutHandler, this, &AFPSCharacter::TimeOutSlide, SlideTimeOut, false);
 }
 
-bool AFPSCharacter::Server_SlideAnim_Validate()
+void AFPSCharacter::Server_RequestSlide_Implementation(bool bStart)
 {
-    return true; // Authorizes the Client's RPC execution
+    if (!bStart)
+    {
+        bHoldingCrouch = false;
+        bWantsCrouchedMovement = false;
+        bPerformedSlide = false;
+        AirSlideIntentDeadline = 0.0;
+        StopSlide();
+        return;
+    }
+
+    const float WalkSpeed = GetWeaponMovementSpeed(EMovementState::State_Walk, false,
+        MovementProfile.Weapon.Get(), GetCharacterMovement()->MaxWalkSpeed);
+    const float ForwardSpeed = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
+    const bool bAirSlideQueued = AirSlideIntentDeadline > GetWorld()->GetTimeSeconds();
+    if (bCanSlide && !bPerformedSlide && (!HealthComponent || HealthComponent->GetHealth() > 0.0f) &&
+        GetCharacterMovement()->IsMovingOnGround() && MovementState != EMovementState::State_Vault &&
+        (bAirSlideQueued || bHoldingSprint || MovementState == EMovementState::State_Sprint) &&
+        ForwardSpeed > WalkSpeed * 0.8f)
+    {
+        AirSlideIntentDeadline = 0.0;
+        bHoldingCrouch = true;
+        StartSlide();
+    }
+    else
+    {
+        Client_RejectSlide();
+    }
 }
 
-void AFPSCharacter::Server_SlideAnim_Implementation()
+void AFPSCharacter::Client_RejectSlide_Implementation()
 {
-    // Server receives the RPC from the Client and broadcasts it to all other machines (and plays it locally for the Host)
-    Multi_SlideAnim();
+    if (MovementState == EMovementState::State_Slide)
+    {
+        GetWorldTimerManager().ClearTimer(SlideStop);
+        GetWorldTimerManager().ClearTimer(SlideTimeOutHandler);
+        bPerformedSlide = false;
+        bCanSlide = true;
+        UpdateMovementState(bWantsCrouchedMovement ? EMovementState::State_Crouch : EMovementState::State_Walk);
+    }
 }
 
 void AFPSCharacter::Multi_SlideAnim_Implementation()
 {
+    if (IsLocallyControlled() && !HasAuthority() && MovementState == EMovementState::State_Slide &&
+        GetWorldTimerManager().IsTimerActive(SlideStop))
+    {
+        return;
+    }
+
     if (FP_SlideMontage && HandsMeshComp->GetAnimInstance())
     {
         HandsMeshComp->GetAnimInstance()->Montage_Play(FP_SlideMontage, 1.0f);
@@ -365,76 +337,67 @@ void AFPSCharacter::TimeOutSlide()
 
 void AFPSCharacter::StopSlide()
 {
-    if (MovementState == EMovementState::State_Slide && FloorAngle > SlideContinueAngle)
+    if (MovementState != EMovementState::State_Slide)
     {
-        bIsSliding = false;
+        return;
+    }
+    if (FloorAngle <= SlideContinueAngle)
+    {
+        GetWorldTimerManager().SetTimer(SlideStop, this, &AFPSCharacter::StopSlide, 0.1f, false);
+        return;
+    }
 
-        if (!HasSpaceToStandUp())
-        {
-            UpdateMovementState(EMovementState::State_Crouch);
-        }
-        else if (bHoldingCrouch)
-        {
-            UpdateMovementState(EMovementState::State_Crouch);
-        }
-        else if (bHoldingSprint && !bRestrictingSprint && !bAngleRestrictsSprint)
-        {
-            UpdateMovementState(EMovementState::State_Sprint);
-        }
-        else
-        {
-            UpdateMovementState(EMovementState::State_Walk);
-        }
-        GetWorldTimerManager().ClearTimer(SlideStop);
-    }
-    else if (FloorAngle < -SlideContinueAngle)
-    {
-        GetWorldTimerManager().SetTimer(SlideStop, this, &AFPSCharacter::StopSlide, 0.1f, false, 0.1f);
-    }
+    GetWorldTimerManager().ClearTimer(SlideStop);
+    UpdateMovementState(HasSpaceToStandUp() && !bHoldingCrouch && !bWantsCrouchedMovement
+        ? EMovementState::State_Walk : EMovementState::State_Crouch);
 }
 
 void AFPSCharacter::StartAds()
 {
     bWantsToAim = true;
-    bRestrictingSprint = true; 
-    
-    // Force the player out of a sprint immediately upon aiming
     if (MovementState == EMovementState::State_Sprint)
     {
         UpdateMovementState(EMovementState::State_Walk);
     }
+    RefreshAimState();
 }
 
 void AFPSCharacter::StopAds()
 {
     bWantsToAim = false;
-    bRestrictingSprint = false;
-
-    // Immediately abort the ADS firing montage so the AnimBP can return to the hip-fire blend space
-    if (InventoryComponent && InventoryComponent->GetCurrentWeapon())
+    RefreshAimState();
+    if (const AWeaponBase* Weapon = InventoryComponent ? InventoryComponent->GetCurrentWeapon() : nullptr)
     {
-        if (UAnimMontage* AdsFireMontage = InventoryComponent->GetCurrentWeapon()->GetStaticWeaponData()->FP_Player_ADS_Shot)
+        UAnimMontage* Montage = Weapon->GetStaticWeaponData()->FP_Player_ADS_Shot;
+        if (UAnimInstance* AnimInstance = HandsMeshComp->GetAnimInstance(); AnimInstance && Montage)
         {
-            if (GetHandsMesh() && GetHandsMesh()->GetAnimInstance())
-            {
-                GetHandsMesh()->GetAnimInstance()->Montage_Stop(0.2f, AdsFireMontage);
-            }
+            AnimInstance->Montage_Stop(0.2f, Montage);
         }
     }
-    
-    float ForwardVelocity = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
-    float RightVelocity = FVector::DotProduct(GetVelocity(), GetActorRightVector());
+}
 
-    // Automatically resume sprint if the player is still holding the key and moving safely
-    if (bHoldingSprint && !bAngleRestrictsSprint && (ForwardVelocity != 0 || RightVelocity != 0))
+bool AFPSCharacter::IsPlayerAiming() const
+{
+    if (!HasAuthority() && !IsLocallyControlled())
     {
-        UpdateMovementState(EMovementState::State_Sprint);
+        return bIsAiming;
+    }
+
+    return bWantsToAim && MovementState != EMovementState::State_Slide &&
+        MovementState != EMovementState::State_Vault && (!InventoryComponent || !InventoryComponent->IsPerformingWeaponSwap());
+}
+
+void AFPSCharacter::RefreshAimState()
+{
+    if (HasAuthority())
+    {
+        bIsAiming = IsPlayerAiming();
     }
 }
 
 void AFPSCharacter::CheckVault()
 {
-    if (!bCanVault)
+    if (!bCanVault || !VaultTimelineCurve || (HealthComponent && HealthComponent->GetHealth() <= 0.0f))
         return;
 
     float ForwardVelocity = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
@@ -603,14 +566,7 @@ void AFPSCharacter::TimelineProgress(const float Value)
     if (Value == 1)
     {
         bIsVaulting = false;
-        if (bHoldingSprint)
-        {
-            UpdateMovementState(EMovementState::State_Sprint);
-        }
-        else
-        {
-            UpdateMovementState(EMovementState::State_Walk);
-        }
+        UpdateMovementState(EMovementState::State_Walk);
     }
 }
 
@@ -638,22 +594,9 @@ void AFPSCharacter::CheckGroundAngle(float DeltaTime)
     }
 }
 
-float AFPSCharacter::CheckRelativeMovementAngle(const float DeltaTime) const
+bool AFPSCharacter::HasSpaceToStandUp() const
 {
-    const FVector MovementVector = GetVelocity();
-    const FRotator MovementRotator = GetActorRotation();
-    const FVector RelativeMovementVector = MovementRotator.UnrotateVector(MovementVector);
-
-    if (bDrawDebug)
-    {
-        GEngine->AddOnScreenDebugMessage(-1, DeltaTime, FColor::Orange, FString::SanitizeFloat(FMath::Abs(RelativeMovementVector.HeadingAngle() * (180 / PI))));
-    }
-
-    return FMath::Abs(RelativeMovementVector.HeadingAngle());
-}
-
-bool AFPSCharacter::HasSpaceToStandUp()
-{
+    FHitResult StandUpHit;
     FVector CenterVector = GetActorLocation();
     CenterVector.Z += 44;
 
@@ -685,310 +628,247 @@ bool AFPSCharacter::HasSpaceToStandUp()
 
 void AFPSCharacter::Vault(const FTransform TargetTransform)
 {
-    // Updating our target location and playing the vault timeline from start
-    VaultStartLocation = GetActorTransform();
-    VaultEndLocation = TargetTransform;
-    UpdateMovementState(EMovementState::State_Vault);
-    if (VaultMontage)
+    if (HasAuthority())
     {
-        HandsMeshComp->GetAnimInstance()->Montage_Play(VaultMontage, 1.0f);
-        ThirdPersonMesh->GetAnimInstance()->Montage_Play(VaultMontage, 1.0f);
-        if (!IsNetMode(NM_DedicatedServer) && !IsNetMode(NM_ListenServer))
-        {
-            Server_Vault(TargetTransform);
-        }
         Multi_Vault(TargetTransform);
     }
-    VaultTimeline.PlayFromStart();
+    else if (IsLocallyControlled())
+    {
+        Multi_Vault_Implementation(TargetTransform);
+        Server_Vault();
+    }
 }
 
-void AFPSCharacter::Server_Vault_Implementation(const FTransform TargetTransform)
+void AFPSCharacter::Server_Vault_Implementation()
 {
-    // Updating our target location and playing the vault timeline from start
-    VaultStartLocation = GetActorTransform();
-    VaultEndLocation = TargetTransform;
-    UpdateMovementState(EMovementState::State_Vault);
-    if (VaultMontage)
-    {
-        HandsMeshComp->GetAnimInstance()->Montage_Play(VaultMontage, 1.0f);
-        ThirdPersonMesh->GetAnimInstance()->Montage_Play(VaultMontage, 1.0f);
-    }
-    VaultTimeline.PlayFromStart();
+    CheckVault();
 }
 
 void AFPSCharacter::Multi_Vault_Implementation(const FTransform TargetTransform)
 {
-    // Updating our target location and playing the vault timeline from start
+    if (IsLocallyControlled() && VaultTimeline.IsPlaying())
+    {
+        VaultEndLocation = TargetTransform;
+        return;
+    }
+
     VaultStartLocation = GetActorTransform();
     VaultEndLocation = TargetTransform;
     UpdateMovementState(EMovementState::State_Vault);
     if (VaultMontage)
     {
-        HandsMeshComp->GetAnimInstance()->Montage_Play(VaultMontage, 1.0f);
-        ThirdPersonMesh->GetAnimInstance()->Montage_Play(VaultMontage, 1.0f);
+        if (UAnimInstance* AnimInstance = HandsMeshComp->GetAnimInstance())
+        {
+            AnimInstance->Montage_Play(VaultMontage);
+        }
+        if (UAnimInstance* AnimInstance = ThirdPersonMesh->GetAnimInstance())
+        {
+            AnimInstance->Montage_Play(VaultMontage);
+        }
     }
     VaultTimeline.PlayFromStart();
 }
 
-void AFPSCharacter::Multi_UpdateMovementState_Implementation(const EMovementState NewMovementState)
+void AFPSCharacter::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
 {
-    // Clearing sprinting and crouching flags
-    bIsSprinting = false;
-    bIsCrouching = false;
-    bIsWalking = false;
-    bIsVaulting = false;
-    bIsSliding = false;
+    Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+    DOREPLIFETIME_CONDITION(AFPSCharacter, MovementState, COND_SkipOwner);
+    DOREPLIFETIME_CONDITION(AFPSCharacter, bIsAiming, COND_SkipOwner);
+    DOREPLIFETIME(AFPSCharacter, MovementProfile);
+}
 
-    // Updating the movement state
-    MovementState = NewMovementState;
+void AFPSCharacter::OnRep_MovementState()
+{
+    bIsSprinting = MovementState == EMovementState::State_Sprint;
+    bIsCrouching = MovementState == EMovementState::State_Crouch;
+    bIsWalking = MovementState == EMovementState::State_Walk;
+    bIsSliding = MovementState == EMovementState::State_Slide;
+    bIsVaulting = MovementState == EMovementState::State_Vault;
+    ApplyMovementTuning(MovementState);
+}
 
-    if (MovementDataMap.Contains(MovementState))
+void AFPSCharacter::UpdateMovementState(EMovementState NewState)
+{
+    if (MovementState == NewState)
     {
-        // Updating CharacterMovementComponent variables based on movement state
-        if (InventoryComponent)
+        return;
+    }
+
+    const EMovementState PreviousState = MovementState;
+    MovementState = NewState;
+    OnRep_MovementState();
+    RefreshAimState();
+
+    AWeaponBase* Weapon = InventoryComponent ? InventoryComponent->GetCurrentWeapon() : nullptr;
+    if (NewState == EMovementState::State_Slide && Weapon)
+    {
+        Weapon->StopFire();
+        if (HasAuthority() && Weapon->IsReloading())
         {
-            if (InventoryComponent->GetCurrentWeapon())
+            if (Weapon->GetLoadedAmmo() <= 0 && IsCurrentWeaponReady(Weapon))
             {
-                // Check if AnimationWaitDelay timer is active and get its remaining time
-                float RemainingTime = 0.0f;
-                ActiveTimer = InventoryComponent->GetCurrentWeapon()->GetAnimationWaitDelay();
-                RemainingTime = GetWorld()->GetTimerManager().GetTimerRemaining(ActiveTimer);
-                if (GetWorld()->GetTimerManager().IsTimerActive(ActiveTimer))
-                {
-                    FTimerDelegate TimerDelegate = FTimerDelegate::CreateUObject(this, &AFPSCharacter::EnableWeaponFire);
-                    if (!GetWorld()->GetTimerManager().IsTimerActive(WaitForAnim))
-                    {
-                        GetWorld()->GetTimerManager().ClearTimer(WaitForAnim);
-                        GetWorld()->GetTimerManager().SetTimer(WaitForAnim, TimerDelegate, RemainingTime, false);
-                    }
-                }
-                else
-                {
-                    InventoryComponent->GetCurrentWeapon()->SetCanFire(MovementDataMap[MovementState].bCanFire);
-                }
-                InventoryComponent->GetCurrentWeapon()->SetCanReload(MovementDataMap[MovementState].bCanReload);
+                PendingEmptyReload = Weapon;
             }
+            Weapon->CancelReload();
         }
-        GetCharacterMovement()->MaxAcceleration = MovementDataMap[MovementState].MaxAcceleration;
-        GetCharacterMovement()->BrakingDecelerationWalking = MovementDataMap[MovementState].BreakingDecelerationWalking;
-        GetCharacterMovement()->GroundFriction = MovementDataMap[MovementState].GroundFriction;
-        GetCharacterMovement()->MaxWalkSpeed = MovementDataMap[MovementState].MaxWalkSpeed;
     }
-
-    // Updating sprinting and crouching flags
-    if (MovementState == EMovementState::State_Crouch)
+    else if (HasAuthority() && PreviousState == EMovementState::State_Slide && PendingEmptyReload)
     {
-        bIsCrouching = true;
-    }
-    if (MovementState == EMovementState::State_Sprint)
-    {
-        bIsSprinting = true;
-    }
-    if (MovementState == EMovementState::State_Walk)
-    {
-        bIsWalking = true;
-    }
-    if (MovementState == EMovementState::State_Vault)
-    {
-        bIsVaulting = true;
-    }
-    if (MovementState == EMovementState::State_Slide)
-    {
-        bIsSliding = true;
+        RetryEmptyReload();
     }
 }
 
-void AFPSCharacter::Server_UpdateMovementState_Implementation(const EMovementState NewMovementState)
+void AFPSCharacter::ApplyMovementTuning(EMovementState State)
 {
-    // Clearing sprinting and crouching flags
-    bIsSprinting = false;
-    bIsCrouching = false;
-    bIsWalking = false;
-    bIsVaulting = false;
-    bIsSliding = false;
-
-    // Updating the movement state
-    MovementState = NewMovementState;
-
-    if (MovementDataMap.Contains(MovementState))
+    if (const FMovementVariables* Movement = MovementDataMap.Find(State))
     {
-        // Updating CharacterMovementComponent variables based on movement state
-        if (InventoryComponent)
+        UCharacterMovementComponent* Component = GetCharacterMovement();
+        Component->MaxAcceleration = Movement->MaxAcceleration;
+        Component->BrakingDecelerationWalking = Movement->BreakingDecelerationWalking;
+        Component->GroundFriction = Movement->GroundFriction;
+    }
+}
+
+void AFPSCharacter::UpdateMovementCapsule(EMovementState State, float DeltaSeconds)
+{
+    UCapsuleComponent* Capsule = GetCapsuleComponent();
+    const float TargetHeight = State == EMovementState::State_Crouch || State == EMovementState::State_Slide
+        ? CrouchedCapsuleHalfHeight : DefaultCapsuleHalfHeight;
+    const float Height = Capsule->GetUnscaledCapsuleHalfHeight();
+    const float NewHeight = FMath::FInterpTo(Height, TargetHeight, DeltaSeconds, CrouchSpeed);
+    if (!FMath::IsNearlyEqual(Height, NewHeight))
+    {
+        Capsule->SetCapsuleHalfHeight(NewHeight);
+    }
+}
+
+uint8 AFPSCharacter::GetMovementInputFlags() const
+{
+    return (bWantsToAim ? FSavedMove_Character::FLAG_Custom_0 : 0) |
+        (bHoldingSprint ? FSavedMove_Character::FLAG_Custom_1 : 0) |
+        (bWantsCrouchedMovement ? FSavedMove_Character::FLAG_Custom_2 : 0) |
+        (bWantsToFire ? FSavedMove_Character::FLAG_Custom_3 : 0);
+}
+
+void AFPSCharacter::ApplyServerMovementIntent(uint8 Flags)
+{
+    bWantsToAim = (Flags & FSavedMove_Character::FLAG_Custom_0) != 0;
+    bHoldingSprint = (Flags & FSavedMove_Character::FLAG_Custom_1) != 0;
+    bWantsCrouchedMovement = (Flags & FSavedMove_Character::FLAG_Custom_2) != 0;
+    if (!bWantsCrouchedMovement)
+    {
+        AirSlideIntentDeadline = 0.0;
+    }
+    else if (GetCharacterMovement()->IsFalling())
+    {
+        AirSlideIntentDeadline = GetWorld()->GetTimeSeconds() + 0.25;
+    }
+    RefreshAimState();
+}
+
+EMovementState AFPSCharacter::ResolveMovementState(uint8 Flags, const FVector& MoveAcceleration,
+    EMovementState PriorState, bool bReloading) const
+{
+    if (PriorState == EMovementState::State_Slide || PriorState == EMovementState::State_Vault)
+    {
+        return PriorState;
+    }
+    const bool bCrouchInput = (Flags & FSavedMove_Character::FLAG_Custom_2) != 0;
+    if ((bCrouchInput && (GetCharacterMovement()->IsMovingOnGround() || PriorState == EMovementState::State_Crouch)) ||
+        (PriorState == EMovementState::State_Crouch && !HasSpaceToStandUp()))
+    {
+        return EMovementState::State_Crouch;
+    }
+    if (MoveAcceleration.IsNearlyZero())
+    {
+        return EMovementState::State_Idle;
+    }
+
+    const bool bSprintInput = (Flags & FSavedMove_Character::FLAG_Custom_1) != 0;
+    const bool bAimOrFire = (Flags & (FSavedMove_Character::FLAG_Custom_0 | FSavedMove_Character::FLAG_Custom_3)) != 0;
+    const bool bDirectionAllowsSprint = !bRestrictSprintAngle ||
+        FVector::DotProduct(GetActorForwardVector(), MoveAcceleration.GetSafeNormal2D()) >=
+            FMath::Cos(FMath::DegreesToRadians(SprintAngleLimit));
+    return bSprintInput && !bAimOrFire && GetCharacterMovement()->IsMovingOnGround() &&
+        bDirectionAllowsSprint && !bReloading
+        ? EMovementState::State_Sprint : EMovementState::State_Walk;
+}
+
+float AFPSCharacter::GetWeaponMovementSpeed(EMovementState State, bool bAim, const AWeaponBase* Weapon,
+    float DefaultSpeed) const
+{
+    const FMovementVariables* Movement = MovementDataMap.Find(State);
+    if (!Movement)
+    {
+        return DefaultSpeed;
+    }
+
+    float Multiplier = 1.0f;
+    if (const FStaticWeaponData* Data = Weapon ? Weapon->GetStaticWeaponData() : nullptr)
+    {
+        switch (State)
         {
-            if (InventoryComponent->GetCurrentWeapon())
-            {
-                // Check if AnimationWaitDelay timer is active and get its remaining time
-                float RemainingTime = 0.0f;
-                ActiveTimer = InventoryComponent->GetCurrentWeapon()->GetAnimationWaitDelay();
-                RemainingTime = GetWorld()->GetTimerManager().GetTimerRemaining(ActiveTimer);
-                if (GetWorld()->GetTimerManager().IsTimerActive(ActiveTimer))
-                {
-                    FTimerDelegate TimerDelegate = FTimerDelegate::CreateUObject(this, &AFPSCharacter::EnableWeaponFire);
-                    if (!GetWorld()->GetTimerManager().IsTimerActive(WaitForAnim))
-                    {
-                        GetWorld()->GetTimerManager().ClearTimer(WaitForAnim);
-                        GetWorld()->GetTimerManager().SetTimer(WaitForAnim, TimerDelegate, RemainingTime, false);
-                    }
-                }
-                else
-                {
-                    InventoryComponent->GetCurrentWeapon()->SetCanFire(MovementDataMap[MovementState].bCanFire);
-                }
-                InventoryComponent->GetCurrentWeapon()->SetCanReload(MovementDataMap[MovementState].bCanReload);
-            }
+        case EMovementState::State_Idle:
+        case EMovementState::State_Walk:
+            Multiplier = bAim ? Data->ADSWalkSpeedMultiplier : Data->WalkSpeedMultiplier;
+            break;
+        case EMovementState::State_Sprint:
+            Multiplier = Data->SprintSpeedMultiplier;
+            break;
+        case EMovementState::State_Crouch:
+            Multiplier = bAim ? Data->ADSCrouchSpeedMultiplier : 1.0f;
+            break;
+        default:
+            break;
         }
-        GetCharacterMovement()->MaxAcceleration = MovementDataMap[MovementState].MaxAcceleration;
-        GetCharacterMovement()->BrakingDecelerationWalking = MovementDataMap[MovementState].BreakingDecelerationWalking;
-        GetCharacterMovement()->GroundFriction = MovementDataMap[MovementState].GroundFriction;
-        GetCharacterMovement()->MaxWalkSpeed = MovementDataMap[MovementState].MaxWalkSpeed;
     }
 
-    // Updating sprinting and crouching flags
-    if (MovementState == EMovementState::State_Crouch)
-    {
-        bIsCrouching = true;
-    }
-    if (MovementState == EMovementState::State_Sprint)
-    {
-        bIsSprinting = true;
-    }
-    if (MovementState == EMovementState::State_Walk)
-    {
-        bIsWalking = true;
-    }
-    if (MovementState == EMovementState::State_Vault)
-    {
-        bIsVaulting = true;
-    }
-    if (MovementState == EMovementState::State_Slide)
-    {
-        bIsSliding = true;
-    }
-    Multi_UpdateMovementState(NewMovementState);
+    return Movement->MaxWalkSpeed * (FMath::IsFinite(Multiplier) ? FMath::Max(0.0f, Multiplier) : 1.0f);
 }
 
-// Function that determines the player's maximum speed and other related variables based on movement state
-void AFPSCharacter::UpdateMovementState(const EMovementState NewMovementState)
+void AFPSCharacter::RefreshWeaponMovementProfile()
 {
-    // Prevent Reliable RPC network floods by ignoring redundant state updates
-    if (MovementState == NewMovementState) return;
-
-    // Clearing sprinting and crouching flags
-    bIsSprinting = false;
-    bIsCrouching = false;
-    bIsWalking = false;
-    bIsVaulting = false;
-    bIsSliding = false;
-
-    // Updating the movement state
-    MovementState = NewMovementState;
-
-    if (MovementDataMap.Contains(MovementState))
+    if (UInventoryComponent* Inventory = InventoryComponent ? InventoryComponent : FindComponentByClass<UInventoryComponent>();
+        HasAuthority() && Inventory && MovementProfile.Weapon.Get() != Inventory->GetCurrentWeapon())
     {
-        // Updating CharacterMovementComponent variables based on movement state
-        if (InventoryComponent)
-        {
-            if (InventoryComponent->GetCurrentWeapon())
-            {
-                // Check if AnimationWaitDelay timer is active and get its remaining time
-                float RemainingTime = 0.0f;
-                ActiveTimer = InventoryComponent->GetCurrentWeapon()->GetAnimationWaitDelay();
-                RemainingTime = GetWorld()->GetTimerManager().GetTimerRemaining(ActiveTimer);
-                if (GetWorld()->GetTimerManager().IsTimerActive(ActiveTimer))
-                {
-                    FTimerDelegate TimerDelegate = FTimerDelegate::CreateUObject(this, &AFPSCharacter::EnableWeaponFire);
-                    if (!GetWorld()->GetTimerManager().IsTimerActive(WaitForAnim))
-                    {
-                        GetWorld()->GetTimerManager().ClearTimer(WaitForAnim);
-                        GetWorld()->GetTimerManager().SetTimer(WaitForAnim, TimerDelegate, RemainingTime, false);
-                    }
-                }
-                else
-                {
-                    InventoryComponent->GetCurrentWeapon()->SetCanFire(MovementDataMap[MovementState].bCanFire);
-                }
-                InventoryComponent->GetCurrentWeapon()->SetCanReload(MovementDataMap[MovementState].bCanReload);
-            }
-        }
-        GetCharacterMovement()->MaxAcceleration = MovementDataMap[MovementState].MaxAcceleration;
-        GetCharacterMovement()->BrakingDecelerationWalking = MovementDataMap[MovementState].BreakingDecelerationWalking;
-        GetCharacterMovement()->GroundFriction = MovementDataMap[MovementState].GroundFriction;
-        GetCharacterMovement()->MaxWalkSpeed = MovementDataMap[MovementState].MaxWalkSpeed;
+        PreviousMovementProfile = MovementProfile;
+        MovementProfile.Weapon = Inventory->GetCurrentWeapon();
+        ++MovementProfile.Revision;
+        bWaitingForMovementProfileAck = !IsLocallyControlled();
+        MovementProfileAckDeadline = GetWorld()->GetTimeSeconds() + 0.5;
+        ForceNetUpdate();
     }
-
-    // Updating sprinting and crouching flags
-    if (MovementState == EMovementState::State_Crouch)
-    {
-        bIsCrouching = true;
-    }
-    if (MovementState == EMovementState::State_Sprint)
-    {
-        bIsSprinting = true;
-    }
-    if (MovementState == EMovementState::State_Walk)
-    {
-        bIsWalking = true;
-    }
-    if (MovementState == EMovementState::State_Vault)
-    {
-        bIsVaulting = true;
-    }
-    if (MovementState == EMovementState::State_Slide)
-    {
-        bIsSliding = true;
-    }
-    if (!HasAuthority())
-    {
-        Server_UpdateMovementState(NewMovementState);
-    }
-    else
-    {
-        Multi_UpdateMovementState(NewMovementState);
-    }
+    RefreshAimState();
 }
 
-void AFPSCharacter::EnableWeaponFire()
+AWeaponBase* AFPSCharacter::SelectServerMovementProfile(uint32 ObservedRevision)
 {
-    if (InventoryComponent && InventoryComponent->GetCurrentWeapon())
+    if (ObservedRevision == MovementProfile.Revision || GetWorld()->GetTimeSeconds() >= MovementProfileAckDeadline)
     {
-        InventoryComponent->GetCurrentWeapon()->SetCanFire(MovementDataMap[MovementState].bCanFire);
+        bWaitingForMovementProfileAck = false;
     }
+
+    // Accept the previous server profile only while its replacement is in flight.
+    return bWaitingForMovementProfileAck && ObservedRevision == PreviousMovementProfile.Revision
+        ? PreviousMovementProfile.Weapon.Get() : MovementProfile.Weapon.Get();
 }
 
-void AFPSCharacter::Server_VaultTimelineTick_Implementation(const float DeltaTime)
-{
-    VaultTimeline.TickTimeline(DeltaTime);
-}
-
-void AFPSCharacter::Multi_VaultTimelineTick_Implementation(const float DeltaTime)
-{
-    VaultTimeline.TickTimeline(DeltaTime);
-}
-
-// Called every frame
 void AFPSCharacter::Tick(const float DeltaTime)
 {
     Super::Tick(DeltaTime);
 
-    // Timeline tick
     VaultTimeline.TickTimeline(DeltaTime);
-    Multi_VaultTimelineTick(DeltaTime);
-    if (!IsNetMode(NM_DedicatedServer) && !IsNetMode(NM_ListenServer))
+
+    if (!HasAuthority() && !IsLocallyControlled())
     {
-        Server_VaultTimelineTick(DeltaTime);
+        UpdateMovementCapsule(MovementState, DeltaTime);
     }
 
-    // Crouching
-    // Sets the new Target Half Height based on whether the player is crouching or standing
-    const float TargetHalfHeight = (MovementState == EMovementState::State_Crouch || MovementState == EMovementState::State_Slide) ? CrouchedCapsuleHalfHeight : DefaultCapsuleHalfHeight;
-    const float CameraTargetOffset = (MovementState == EMovementState::State_Crouch || MovementState == EMovementState::State_Slide) ? DefaultCameraOffset + CrouchedCameraHeightDelta : DefaultCameraOffset;
-    // Interpolates between the current height and the target height
-    const float NewHalfHeight = FMath::FInterpTo(GetCapsuleComponent()->GetScaledCapsuleHalfHeight(), TargetHalfHeight, DeltaTime, CrouchSpeed);
+    const float CameraTargetOffset = MovementState == EMovementState::State_Crouch ||
+        MovementState == EMovementState::State_Slide ? DefaultCameraOffset + CrouchedCameraHeightDelta : DefaultCameraOffset;
     const float NewLocation = FMath::FInterpTo(CurrentCameraOffset, CameraTargetOffset, DeltaTime, CrouchSpeed);
     CurrentCameraOffset = NewLocation;
-    // Sets the half height of the capsule component to the new interpolated half height
-    GetCapsuleComponent()->SetCapsuleHalfHeight(NewHalfHeight);
-    
+
     // Apply Control Rotation Pitch to the Pivot
     if (Controller)
     {
@@ -1002,35 +882,22 @@ void AFPSCharacter::Tick(const float DeltaTime)
     NewPivotLocation.Z = NewLocation;
     PivotComponent->SetRelativeLocation(NewPivotLocation);
 
-    if (bRestrictSprintAngle)
-    {
-        const float CurrentRelativeMovementAngle = CheckRelativeMovementAngle(DeltaTime);
-
-        // Sprinting
-        if (CurrentRelativeMovementAngle > (SprintAngleLimit * (PI / 180)) && MovementState == EMovementState::State_Sprint)
-        {
-            UpdateMovementState(EMovementState::State_Walk);
-            bAngleRestrictsSprint = true;
-        }
-        else if (CurrentRelativeMovementAngle < (SprintAngleLimit * (PI / 180)) && bAngleRestrictsSprint && bHoldingSprint)
-        {
-            if (!bRestrictingSprint) 
-            { 
-                UpdateMovementState(EMovementState::State_Sprint); 
-            }
-            bAngleRestrictsSprint = false;
-        }
-    }
-
     // FOV adjustments
     if (MovementDataMap.Contains(EMovementState::State_Walk))
     {
-        float TargetFOV = ((MovementState == EMovementState::State_Sprint || MovementState == EMovementState::State_Slide) && GetVelocity().Size() > MovementDataMap[EMovementState::State_Walk].MaxWalkSpeed) ? BaseFOV + FOVOffset + SpeedFOVChange : BaseFOV + FOVOffset;
+        const float WalkSpeed = GetWeaponMovementSpeed(EMovementState::State_Walk, false,
+            MovementProfile.Weapon.Get(), GetCharacterMovement()->MaxWalkSpeed);
+        float TargetFOV = BaseFOV + FOVOffset;
+        if ((MovementState == EMovementState::State_Sprint || MovementState == EMovementState::State_Slide) &&
+            GetVelocity().Size() > WalkSpeed)
+        {
+            TargetFOV += SpeedFOVChange;
+        }
         if (InventoryComponent)
         {
             if (InventoryComponent->GetCurrentWeapon())
             {
-                if (bIsAiming && InventoryComponent->GetCurrentWeapon()->GetStaticWeaponData()->bAimingFOV && !InventoryComponent->GetCurrentWeapon()->IsReloading())
+                if (IsPlayerAiming() && InventoryComponent->GetCurrentWeapon()->GetStaticWeaponData()->bAimingFOV && !InventoryComponent->GetCurrentWeapon()->IsReloading())
                 {
                     TargetFOV = BaseFOV + FOVOffset - InventoryComponent->GetCurrentWeapon()->GetStaticWeaponData()->AimingFOVChange;
                 }
@@ -1047,38 +914,25 @@ void AFPSCharacter::Tick(const float DeltaTime)
         UE_LOG(LogProfilingDebugging, Error, TEXT("Set up data in MovementDataMap! Fov adjustments"))
     }
 
-    // Continuous aiming check evaluating swap states to temporarily suppress the aiming pose during transitions
-    if (bWantsToAim == true && MovementState != EMovementState::State_Slide)
-    {
-        if (InventoryComponent && InventoryComponent->IsPerformingWeaponSwap())
-        {
-            bIsAiming = false;
-        }
-        else
-        {
-            bIsAiming = true;
-        }
-    }
-    else
-    {
-        bIsAiming = false;
-    }
-
     // Slide performed check, so that if the player is in the air and presses the slide key, they slide when they land
-    if (GetCharacterMovement()->IsMovingOnGround() && !bPerformedSlide && bWantsToSlide)
+    if (IsLocallyControlled() && GetCharacterMovement()->IsMovingOnGround() && !bPerformedSlide && bWantsToSlide)
     {
         float ForwardVelocity = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
         
         // Enforce forward-biased sliding upon landing
-        if (ForwardVelocity > MovementDataMap[EMovementState::State_Walk].MaxWalkSpeed * 0.8f)
+        const float WalkSpeed = GetWeaponMovementSpeed(EMovementState::State_Walk, false,
+            MovementProfile.Weapon.Get(), GetCharacterMovement()->MaxWalkSpeed);
+        if (ForwardVelocity > WalkSpeed * 0.8f)
         {
             StartSlide();
             bWantsToSlide = false;
         }
     }
 
-    // Checks whether we can vault every frame
-    CheckVault();
+    if (HasAuthority() || IsLocallyControlled())
+    {
+        CheckVault();
+    }
 
     // Checks the floor angle to determine whether we should keep sliding or not
     CheckGroundAngle(DeltaTime);
@@ -1181,144 +1035,232 @@ void AFPSCharacter::SetupPlayerInputComponent(UInputComponent *PlayerInputCompon
     }
 }
 
+bool AFPSCharacter::IsCurrentWeaponReady(const AWeaponBase* Weapon) const
+{
+    return IsValid(Weapon) && InventoryComponent && InventoryComponent->GetCurrentWeapon() == Weapon &&
+        Weapon->GetOwner() == this && !InventoryComponent->IsPerformingWeaponSwap() &&
+        (!HealthComponent || HealthComponent->GetHealth() > 0.0f);
+}
+
+bool AFPSCharacter::CanUseWeaponForFire(const AWeaponBase* Weapon) const
+{
+    return IsCurrentWeaponReady(Weapon) && MovementState != EMovementState::State_Slide &&
+        CanFireInCurrentState() && !Weapon->IsReloading();
+}
+
+FVector AFPSCharacter::GetWeaponViewOrigin() const
+{
+    if (IsLocallyControlled())
+    {
+        return CameraComponent->GetComponentLocation();
+    }
+
+    return GetPawnViewLocation() + FVector::UpVector * (CurrentCameraOffset - DefaultCameraOffset);
+}
+
 void AFPSCharacter::Fire()
 {
     bWantsToFire = true;
-    bRestrictingSprint = true;
-    if (MovementState == EMovementState::State_Sprint)
-	{
-		UpdateMovementState(EMovementState::State_Walk);
-	}
-
-	if (InventoryComponent && InventoryComponent->IsPerformingWeaponSwap()) return;
-
-	if (InventoryComponent->GetCurrentWeapon())
-    {
-        if (InventoryComponent->GetCurrentWeapon()->CanFire() && !InventoryComponent->GetCurrentWeapon()->IsReloading())
-        {
-            FVector CameraLocation = GetCameraComponent()->GetComponentLocation();
-            FRotator CameraRotation = GetCameraComponent()->GetComponentRotation();
-            
-            InventoryComponent->GetCurrentWeapon()->StartFire(CameraLocation, CameraRotation);
-            
-            if (!HasAuthority())
-            {
-                Server_Fire(CameraLocation, CameraRotation);
-            }
-        }
-    }
+    TryFireCurrentWeapon();
 }
 
-bool AFPSCharacter::Server_Fire_Validate(FVector CameraLocation, FRotator CameraRotation)
+void AFPSCharacter::TryFireCurrentWeapon()
 {
-    return true;
-}
-
-void AFPSCharacter::Server_Fire_Implementation(FVector CameraLocation, FRotator CameraRotation)
-{
-    if (InventoryComponent->GetCurrentWeapon())
+    AWeaponBase* Weapon = InventoryComponent ? InventoryComponent->GetCurrentWeapon() : nullptr;
+    if (!IsCurrentWeaponReady(Weapon) || Weapon->IsReloading())
     {
-        InventoryComponent->GetCurrentWeapon()->StartFire(CameraLocation, CameraRotation);
-    }
-}
-
-void AFPSCharacter::StopFire()
-{
-    bWantsToFire = false;
-    bRestrictingSprint = false;
-    
-    // Automatically resume sprint if the player is still holding the key, moving safely, and not aiming
-    float ForwardVelocity = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
-    float RightVelocity = FVector::DotProduct(GetVelocity(), GetActorRightVector());
-    if (bHoldingSprint && !bAngleRestrictsSprint && !bWantsToAim && (ForwardVelocity != 0 || RightVelocity != 0))
-    {
-        UpdateMovementState(EMovementState::State_Sprint);
+        return;
     }
 
-    if (InventoryComponent->GetCurrentWeapon())
-    {
-        InventoryComponent->GetCurrentWeapon()->StopFire();
-        if (!HasAuthority())
-        {
-            Server_StopFire();
-        }
-    }
-}
-
-bool AFPSCharacter::Server_StopFire_Validate()
-{
-    return true;
-}
-
-void AFPSCharacter::Server_StopFire_Implementation()
-{
-    if (InventoryComponent->GetCurrentWeapon())
-    {
-        // 1. Force the Server to clear its own automatic fire timer
-        InventoryComponent->GetCurrentWeapon()->StopFire(); 
-        
-        // 2. Tell the Client to stop their local recoil and timelines
-        InventoryComponent->GetCurrentWeapon()->Client_StopFire();
-    }
-}
-
-void AFPSCharacter::Reload()
-{
-    bRestrictingSprint = true;
     if (MovementState == EMovementState::State_Sprint)
     {
         UpdateMovementState(EMovementState::State_Walk);
     }
 
-    if (IsNetMode(NM_DedicatedServer) || IsNetMode(NM_ListenServer))
+    const FRotator Aim = CameraComponent->GetComponentRotation();
+    if (HasAuthority())
     {
-        if (InventoryComponent->GetCurrentWeapon())
+        if (MovementState == EMovementState::State_Slide && Weapon->GetLoadedAmmo() <= 0)
         {
-            InventoryComponent->GetCurrentWeapon()->Reload();
+            TryBeginReload(Weapon, EReloadReason::AutomaticEmpty);
+        }
+        else if (CanUseWeaponForFire(Weapon))
+        {
+            Weapon->StartFire(GetWeaponViewOrigin(), Aim);
         }
     }
     else
     {
-        Server_Reload();
+        if (CanUseWeaponForFire(Weapon))
+        {
+            Weapon->StartFire(GetWeaponViewOrigin(), Aim);
+        }
+        GetCharacterMovement()->FlushServerMoves();
+        Server_Fire(Weapon, Aim, bWantsToAim);
     }
 }
 
-void AFPSCharacter::Client_CompleteReload_Implementation()
+bool AFPSCharacter::Server_Fire_Validate(AWeaponBase* ExpectedWeapon, FRotator Aim, bool bAimPressed)
 {
-    bRestrictingSprint = false;
-    
-    // Automatically resume sprint if the player is still holding the key, moving safely, and not aiming
-    float ForwardVelocity = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
-    float RightVelocity = FVector::DotProduct(GetVelocity(), GetActorRightVector());
-    
-    if (bHoldingSprint && !bAngleRestrictsSprint && !bWantsToAim && (ForwardVelocity != 0 || RightVelocity != 0))
+    return !Aim.ContainsNaN();
+}
+
+void AFPSCharacter::Server_Fire_Implementation(AWeaponBase* ExpectedWeapon, FRotator Aim, bool bAimPressed)
+{
+    if (!IsCurrentWeaponReady(ExpectedWeapon))
     {
-        UpdateMovementState(EMovementState::State_Sprint);
+        return;
     }
 
-    if (InventoryComponent && InventoryComponent->GetCurrentWeapon())
+    bWantsToFire = true;
+    bWantsToAim = bAimPressed;
+    RefreshAimState();
+    if (MovementState == EMovementState::State_Slide && ExpectedWeapon->GetLoadedAmmo() <= 0)
     {
-        InventoryComponent->GetCurrentWeapon()->SetCanFire(true);
-        InventoryComponent->GetCurrentWeapon()->SetIsReloading(false);
+        TryBeginReload(ExpectedWeapon, EReloadReason::AutomaticEmpty);
+        return;
+    }
+    if (MovementState == EMovementState::State_Sprint)
+    {
+        UpdateMovementState(EMovementState::State_Walk);
+    }
+    if (!CanUseWeaponForFire(ExpectedWeapon))
+    {
+        return;
     }
 
-    // Safely resume firing on the Client now that reload state is definitively cleared
-    if (bWantsToFire)
+    const FRotator ServerAim = GetBaseAimRotation();
+    constexpr float AimToleranceDegrees = 12.0f;
+    const bool bAimWithinTolerance = FVector::DotProduct(ServerAim.Vector(), Aim.Vector()) >=
+        FMath::Cos(FMath::DegreesToRadians(AimToleranceDegrees));
+    ExpectedWeapon->StartFire(GetWeaponViewOrigin(), bAimWithinTolerance ? Aim : ServerAim);
+}
+
+void AFPSCharacter::StopFire()
+{
+    bWantsToFire = false;
+    if (AWeaponBase* Weapon = InventoryComponent ? InventoryComponent->GetCurrentWeapon() : nullptr)
     {
-        Fire();
+        Weapon->StopFire();
+    }
+    if (!HasAuthority())
+    {
+        Server_StopFire();
     }
 }
 
-bool AFPSCharacter::Server_Reload_Validate()
+void AFPSCharacter::Server_StopFire_Implementation()
 {
+    StopFire();
+}
+
+void AFPSCharacter::Reload()
+{
+    AWeaponBase* Weapon = InventoryComponent ? InventoryComponent->GetCurrentWeapon() : nullptr;
+    if (!IsCurrentWeaponReady(Weapon))
+    {
+        return;
+    }
+
+    if (HasAuthority())
+    {
+        TryBeginReload(Weapon, EReloadReason::Manual);
+    }
+    else
+    {
+        GetCharacterMovement()->FlushServerMoves();
+        Server_Reload(Weapon);
+    }
+}
+
+void AFPSCharacter::Server_Reload_Implementation(AWeaponBase* ExpectedWeapon)
+{
+    TryBeginReload(ExpectedWeapon, EReloadReason::Manual);
+}
+
+bool AFPSCharacter::TryBeginReload(AWeaponBase* ExpectedWeapon, EReloadReason Reason)
+{
+    const bool bAutomatic = Reason == EReloadReason::AutomaticEmpty;
+    if (!HasAuthority() || !IsCurrentWeaponReady(ExpectedWeapon) || !ExpectedWeapon->CanBeginReload(bAutomatic))
+    {
+        return false;
+    }
+
+    if (MovementState == EMovementState::State_Slide)
+    {
+        if (bAutomatic)
+        {
+            PendingEmptyReload = ExpectedWeapon;
+        }
+        return false;
+    }
+
+    const EMovementState ReloadState = MovementState == EMovementState::State_Sprint
+        ? EMovementState::State_Walk : MovementState;
+    const FMovementVariables* Movement = MovementDataMap.Find(ReloadState);
+    if (Movement && !Movement->bCanReload)
+    {
+        return false;
+    }
+
+    const double AnimationTimeLeft = ExpectedWeapon->ShotAnimationEndTime - GetWorld()->GetTimeSeconds();
+    if (bAutomatic && AnimationTimeLeft > 0.0)
+    {
+        PendingEmptyReload = ExpectedWeapon;
+        GetWorldTimerManager().SetTimer(PendingReloadTimer, this, &AFPSCharacter::RetryEmptyReload,
+            static_cast<float>(AnimationTimeLeft), false);
+        return false;
+    }
+
+    PendingEmptyReload = nullptr;
+    GetWorldTimerManager().ClearTimer(PendingReloadTimer);
+    UpdateMovementState(ReloadState);
+    ExpectedWeapon->BeginReload();
     return true;
 }
 
-void AFPSCharacter::Server_Reload_Implementation()
+bool AFPSCharacter::CanCommitWeaponReload() const
 {
-    if (InventoryComponent->GetCurrentWeapon())
+    const FMovementVariables* Movement = MovementDataMap.Find(MovementState);
+    return MovementState != EMovementState::State_Slide && (!Movement || Movement->bCanReload);
+}
+
+void AFPSCharacter::RetryEmptyReload()
+{
+    AWeaponBase* Weapon = PendingEmptyReload.Get();
+    PendingEmptyReload = nullptr;
+    TryBeginReload(Weapon, EReloadReason::AutomaticEmpty);
+}
+
+void AFPSCharacter::CancelWeaponActionsForSwap(AWeaponBase* Weapon)
+{
+    if (PendingEmptyReload == Weapon)
     {
-        InventoryComponent->GetCurrentWeapon()->Reload();
+        PendingEmptyReload = nullptr;
+        GetWorldTimerManager().ClearTimer(PendingReloadTimer);
+    }
+    if (Weapon)
+    {
+        Weapon->StopFire();
+        Weapon->CancelRecoilRecovery();
+        Weapon->CancelReload();
+    }
+}
+
+void AFPSCharacter::OnWeaponReloadCompleted(AWeaponBase* Weapon)
+{
+    if (IsCurrentWeaponReady(Weapon))
+    {
+        ResumeFireInput();
+    }
+}
+
+void AFPSCharacter::ResumeFireInput()
+{
+    const AWeaponBase* Weapon = InventoryComponent ? InventoryComponent->GetCurrentWeapon() : nullptr;
+    if (bWantsToFire && Weapon && Weapon->IsAutomatic())
+    {
+        TryFireCurrentWeapon();
     }
 }
 
@@ -1326,7 +1268,8 @@ void AFPSCharacter::Client_CompleteWeaponSwap_Implementation(int32 NewSlotId, AW
 {
 	if (InventoryComponent)
 	{
-		// Force hide ALL equipped weapons except the incoming one to prevent overlapping meshes caused by OnRep race conditions
+		const bool bAlreadyEquipped = InventoryComponent->DidPredictEquip(NewWeapon);
+		// Hide outgoing weapons before applying the confirmed slot.
 		for (auto& Elem : InventoryComponent->EquippedWeapons)
 		{
 			if (Elem.Value && Elem.Value != NewWeapon)
@@ -1343,10 +1286,14 @@ void AFPSCharacter::Client_CompleteWeaponSwap_Implementation(int32 NewSlotId, AW
 		{
 			InventoryComponent->EquippedWeapons.Add(NewSlotId, NewWeapon);
 			NewWeapon->PrimaryActorTick.bCanEverTick = true;
+			if (!NewWeapon->IsReloading())
+			{
+				NewWeapon->ResetWeaponMeshPoseToIdle();
+			}
 			NewWeapon->SetActorHiddenInGame(false);
 			NewWeapon->SetTPAttachment();
 
-			if (GetHandsMesh() && GetHandsMesh()->GetAnimInstance() && NewWeapon->GetStaticWeaponData()->FP_WeaponEquip)
+			if (!bAlreadyEquipped && GetHandsMesh() && GetHandsMesh()->GetAnimInstance() && NewWeapon->GetStaticWeaponData()->FP_WeaponEquip)
 			{
 				GetHandsMesh()->GetAnimInstance()->Montage_Play(NewWeapon->GetStaticWeaponData()->FP_WeaponEquip, 1.0f);
 			}
@@ -1354,17 +1301,17 @@ void AFPSCharacter::Client_CompleteWeaponSwap_Implementation(int32 NewSlotId, AW
 	}
 }
 
-void AFPSCharacter::Client_FinishWeaponSwap_Implementation()
+
+void AFPSCharacter::Client_FinishWeaponSwap_Implementation(AWeaponBase* ExpectedWeapon)
 {
-	if (InventoryComponent)
-	{
-		InventoryComponent->SetPerformingWeaponSwap(false);
-
-		if (AWeaponBase* Weapon = InventoryComponent->GetCurrentWeapon())
-		{
-			Weapon->SetCanFire(CanFireInCurrentState());
-		}
-	}
-
-	ResumeFireInput();
+    if (InventoryComponent && InventoryComponent->GetCurrentWeapon() == ExpectedWeapon)
+    {
+        InventoryComponent->SetPerformingWeaponSwap(false);
+        if (IsValid(ExpectedWeapon))
+        {
+            ExpectedWeapon->PlayDeferredReloadAnimations(*this);
+        }
+        RefreshAimState();
+        ResumeFireInput();
+    }
 }

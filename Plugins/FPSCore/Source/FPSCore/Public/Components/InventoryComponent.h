@@ -54,9 +54,17 @@ public:
 	void UpdateWeapon(AWeaponBase *SpawnedWeapon, const int InventoryPosition, bool bPlayAnim = true);
 
 	// Forces immediate local synchronization of the weapon pointer before OnRep arrives
-	void ForceCurrentWeapon(AWeaponBase* NewWeapon) { CurrentWeapon = NewWeapon; }
+	void ForceCurrentWeapon(AWeaponBase* NewWeapon);
+	bool DidPredictEquip(const AWeaponBase* Weapon) const { return PredictedEquipWeapon.Get() == Weapon; }
 
-	void SetPerformingWeaponSwap(bool bIsSwapping) { bPerformingWeaponSwap = bIsSwapping; }
+	void SetPerformingWeaponSwap(bool bIsSwapping)
+	{
+		bPerformingWeaponSwap = bIsSwapping;
+		if (!bIsSwapping)
+		{
+			bEquippingWeapon = false;
+		}
+	}
 
 	/** Returns the number of weapon slots */
 	int GetNumberOfWeaponSlots() const { return NumberOfWeaponSlots; }
@@ -85,7 +93,7 @@ public:
 	{
 		if (CurrentWeapon != nullptr)
 		{
-			return FText::AsNumber(CurrentWeapon->GetRuntimeWeaponData()->ClipSize);
+			return FText::AsNumber(CurrentWeapon->GetLoadedAmmo());
 		}
 		UE_LOG(LogProfilingDebugging, Log, TEXT("Cannot find Current Weapon"));
 		return FText::FromString("0");
@@ -157,7 +165,7 @@ private:
 
 	/** Called automatically on the Client when the Server changes the weapon */
     UFUNCTION()
-    void OnRep_CurrentWeapon();
+    void OnRep_CurrentWeapon(AWeaponBase* PreviousWeapon);
 
     /** The player's currently equipped weapon */
     UPROPERTY(ReplicatedUsing = OnRep_CurrentWeapon)
@@ -200,6 +208,8 @@ private:
 	int TargetWeaponSlot;
 
 	bool bPerformingWeaponSwap;
+	bool bEquippingWeapon = false;
+	TWeakObjectPtr<AWeaponBase> PredictedEquipWeapon;
 
 	FTimerHandle ReloadRetry;
 	FTimerHandle WeaponSwapTimerHandle;
