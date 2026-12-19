@@ -164,24 +164,36 @@ void AZeroSumGameMode::OnPlayerHealthChanged(UHealthComponent* HealthComponent, 
 		}
 		else
 		{
-			FTimerHandle RespawnHandle;
-			FTimerDelegate RespawnDelegate = FTimerDelegate::CreateUObject(this, &AZeroSumGameMode::RespawnPlayer, VictimController);
+			const TWeakObjectPtr<AController> TargetController(VictimController);
+			FTimerHandle& RespawnHandle = RespawnTimers.FindOrAdd(TargetController);
+			FTimerDelegate RespawnDelegate = FTimerDelegate::CreateUObject(this, &AZeroSumGameMode::RespawnPlayer, TargetController);
 			GetWorldTimerManager().SetTimer(RespawnHandle, RespawnDelegate, 3.0f, false);
 		}
 	}
 }
 
-void AZeroSumGameMode::RespawnPlayer(AController* TargetController)
+void AZeroSumGameMode::RespawnPlayer(TWeakObjectPtr<AController> TargetController)
 {
-	if (TargetController)
+	RespawnTimers.Remove(TargetController);
+	const AZeroSumGameState* GS = GetGameState<AZeroSumGameState>();
+	if (GS && GS->bMatchEnded)
 	{
-		RestartPlayer(TargetController);
+		return;
+	}
+	if (AController* Controller = TargetController.Get(); Controller && !Controller->GetPawn())
+	{
+		RestartPlayer(Controller);
 	}
 }
 
 void AZeroSumGameMode::EndMatch(AZeroSumPlayerState* Winner)
 {
 	GetWorldTimerManager().ClearTimer(MatchTimerHandle);
+	for (auto& Entry : RespawnTimers)
+	{
+		GetWorldTimerManager().ClearTimer(Entry.Value);
+	}
+	RespawnTimers.Reset();
 
 	if (AZeroSumGameState* GS = GetGameState<AZeroSumGameState>())
 	{
@@ -267,6 +279,12 @@ void AZeroSumGameMode::ReturnToLobby()
 
 void AZeroSumGameMode::Logout(AController* Exiting)
 {
+	FTimerHandle RespawnHandle;
+	if (RespawnTimers.RemoveAndCopyValue(TWeakObjectPtr<AController>(Exiting), RespawnHandle))
+	{
+		GetWorldTimerManager().ClearTimer(RespawnHandle);
+	}
+
 	if (Exiting)
 	{
 		for (TActorIterator<AWeaponBase> WeaponIt(GetWorld()); WeaponIt; ++WeaponIt)
@@ -410,8 +428,8 @@ AActor* AZeroSumGameMode::ChoosePlayerStart_Implementation(AController* Player)
 			return A.Distance > B.Distance;
 		});
 
-		int32 TopCount = FMath::Max(2, SpawnDistances.Num() / 2);
-		TopCount = FMath::Min(TopCount, SpawnDistances.Num());
+		const int32 N = SpawnDistances.Num();
+		const int32 TopCount = FMath::Min(N, FMath::Max(2, (3 * N) / 8));
 
 		// Selects a random spawn from the furthest available pool
 		int32 RandomIndex = FMath::RandRange(0, TopCount - 1);

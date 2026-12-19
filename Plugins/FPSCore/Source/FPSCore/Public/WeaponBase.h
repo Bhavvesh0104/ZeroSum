@@ -972,6 +972,7 @@ private:
 
 	bool bIsReloading = false;
 	bool bReloadAnimationsDeferred = false;
+	bool bReloadInterruptedByTraversal = false;
 	bool bReloadStartedEmpty = false;
 	uint32 ActiveReloadId = 0;
 	uint32 LastOwnerReloadCommit = 0;

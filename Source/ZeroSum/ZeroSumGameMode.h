@@ -29,13 +29,14 @@ public:
 
 protected:
 	FTimerHandle MatchTimerHandle;
+	TMap<TWeakObjectPtr<AController>, FTimerHandle> RespawnTimers;
 	
 	TSubclassOf<class AWeaponBase> MatchPrimaryWeapon;
 	TSubclassOf<class AWeaponBase> MatchSecondaryWeapon;
 	
 	void MatchTick();
 	void EndMatch(AZeroSumPlayerState* Winner);
-	void RespawnPlayer(AController* TargetController);
+	void RespawnPlayer(TWeakObjectPtr<AController> TargetController);
 	
 	void TriggerPostMatchWait();
 	void ReturnToLobby();

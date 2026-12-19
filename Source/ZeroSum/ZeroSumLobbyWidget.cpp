@@ -80,10 +80,19 @@ void UZeroSumLobbyWidget::NativeConstruct()
 	if (Btn_Back) Btn_Back->OnClicked.AddDynamic(this, &UZeroSumLobbyWidget::OnReturnToLobbyClicked); 
 	if (Btn_Back) Btn_Back->OnClicked.AddDynamic(this, &UZeroSumLobbyWidget::OnBackClicked);
 	
-	if (Drop_MapSelect) 
+	if (Drop_MapSelect)
 	{
+		Drop_MapSelect->OnSelectionChanged.RemoveDynamic(this, &UZeroSumLobbyWidget::OnMapSelectionChanged);
+		Drop_MapSelect->ClearOptions();
+		const TArray<FString> MapNames = UZeroSumGameInstance::GetLobbyMapNames();
+		for (const FString& Name : MapNames)
+		{
+			Drop_MapSelect->AddOption(Name);
+		}
+		const AZeroSumLobbyGameState* GS = GetWorld()->GetGameState<AZeroSumLobbyGameState>();
+		Drop_MapSelect->SetSelectedOption(GS && MapNames.Contains(GS->SelectedMapName)
+			? GS->SelectedMapName : MapNames[0]);
 		Drop_MapSelect->OnSelectionChanged.AddDynamic(this, &UZeroSumLobbyWidget::OnMapSelectionChanged);
-		Drop_MapSelect->SetSelectedOption(TEXT("Arena")); 
 	}
 }
 

@@ -32,6 +32,9 @@ class ZEROSUM_API UZeroSumGameInstance : public UGameInstance
 public:
 	virtual void Init() override;
 
+	static TArray<FString> GetLobbyMapNames();
+	static const TCHAR* GetLobbyMapURL(const FString& MapName);
+
 	UPROPERTY(BlueprintReadWrite, Category = "Network")
 	FString PlayerUsername = TEXT("DefaultUser");
 

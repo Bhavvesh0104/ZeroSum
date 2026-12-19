@@ -4,6 +4,44 @@
 #include "Online/OnlineSessionNames.h"
 #include "Kismet/GameplayStatics.h"
 
+namespace
+{
+	struct FLobbyMap
+	{
+		const TCHAR* Name;
+		const TCHAR* URL;
+	};
+
+	constexpr FLobbyMap LobbyMaps[] = {
+		{TEXT("Arena"), TEXT("/Game/ZeroSum/Maps/L_Arena?listen")},
+		{TEXT("Yard"), TEXT("/Game/ZeroSum/Maps/L_Yard?listen")},
+		{TEXT("Shipment"), TEXT("/Game/ZeroSum/Maps/L_Shipment?listen")},
+		{TEXT("Forest"), TEXT("/Game/ZeroSum/Maps/L_Forest?listen")}
+	};
+}
+
+TArray<FString> UZeroSumGameInstance::GetLobbyMapNames()
+{
+	TArray<FString> Names;
+	for (const FLobbyMap& Map : LobbyMaps)
+	{
+		Names.Emplace(Map.Name);
+	}
+	return Names;
+}
+
+const TCHAR* UZeroSumGameInstance::GetLobbyMapURL(const FString& MapName)
+{
+	for (const FLobbyMap& Map : LobbyMaps)
+	{
+		if (MapName == Map.Name)
+		{
+			return Map.URL;
+		}
+	}
+	return LobbyMaps[0].URL;
+}
+
 void UZeroSumGameInstance::Init()
 {
 	Super::Init();

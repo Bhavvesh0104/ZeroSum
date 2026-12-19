@@ -4,9 +4,9 @@
 #include "DrawDebugHelpers.h"
 #include "Animation/AnimInstance.h"
 #include "Animation/AnimMontage.h"
-#include "Curves/CurveFloat.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
+#include "EnhancedPlayerInput.h"
 #include "FPSCharacterController.h"
 #include "WeaponBase.h"
 #include "Camera/CameraComponent.h"
@@ -15,7 +15,6 @@
 #include "Components/FPSMovementComponent.h"
 #include "Net/UnrealNetwork.h"
 #include "Components/SkeletalMeshComponent.h"
-#include "Components/TimelineComponent.h"
 #include "Engine/Engine.h"
 #include "TimerManager.h"
 #include "Engine/LocalPlayer.h"
@@ -24,6 +23,8 @@
 #include "EnhancedInputSubsystems.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/GameStateBase.h"
+#include "Engine/World.h"
 #include "GameFramework/InputSettings.h"
 #include "Kismet/KismetMathLibrary.h"
 
@@ -88,14 +89,6 @@ void AFPSCharacter::BeginPlay()
     DefaultCameraOffset = PivotComponent->GetRelativeLocation().Z;
     CurrentCameraOffset = DefaultCameraOffset;
 
-    // Binding a timeline to our vaulting curve
-    if (VaultTimelineCurve)
-    {
-        FOnTimelineFloat TimelineProgress;
-        TimelineProgress.BindUFunction(this, FName("TimelineProgress"));
-        VaultTimeline.AddInterpFloat(VaultTimelineCurve, TimelineProgress);
-    }
-
     // Obtaining our health component
     if (UHealthComponent *HealthComp = FindComponentByClass<UHealthComponent>())
     {
@@ -114,6 +107,9 @@ void AFPSCharacter::BeginPlay()
             RefreshWeaponMovementProfile();
         }
     }
+
+    bTraversalPresentationReady = true;
+    OnRep_TraversalState();
 }
 
 void AFPSCharacter::PawnClientRestart()
@@ -135,15 +131,45 @@ void AFPSCharacter::PawnClientRestart()
     }
 }
 
+float AFPSCharacter::GetTraversalForwardInput(const FVector& Input) const
+{
+    // Jump and Move actions can be dispatched in either order.
+    if (const APlayerController* PC = Cast<APlayerController>(GetController()))
+    {
+        if (const UEnhancedPlayerInput* PlayerInput = Cast<UEnhancedPlayerInput>(PC->PlayerInput.Get());
+            PlayerInput && MovementAction)
+        {
+            return PlayerInput->GetActionValue(MovementAction)[1];
+        }
+    }
+    return FVector::DotProduct(Input.GetClampedToMaxSize(1.0), GetActorForwardVector());
+}
+
 void AFPSCharacter::Jump()
 {
-    Super::Jump(); // Execute the base physics jump
+    if (bJumpHeld)
+    {
+        return;
+    }
+    bJumpHeld = true;
+    UFPSMovementComponent* Movement = CastChecked<UFPSMovementComponent>(GetCharacterMovement());
+    if (Movement->TryQueueTraversal(Movement->GetPendingInputVector()))
+    {
+        return;
+    }
+    Super::Jump();
 
     // Strip the sprint state so the Animation Blueprint falls back to standard air logic
     if (MovementState == EMovementState::State_Sprint)
     {
         UpdateMovementState(EMovementState::State_Walk);
     }
+}
+
+void AFPSCharacter::StopJumping()
+{
+    bJumpHeld = false;
+    Super::StopJumping();
 }
 
 void AFPSCharacter::Move(const FInputActionValue& Value)
@@ -238,7 +264,7 @@ void AFPSCharacter::StopSprint()
 
 void AFPSCharacter::StartSlide()
 {
-    if (MovementState == EMovementState::State_Slide)
+    if (IsTraversalLocked() || MovementState == EMovementState::State_Slide)
     {
         return;
     }
@@ -278,7 +304,7 @@ void AFPSCharacter::Server_RequestSlide_Implementation(bool bStart)
     const float ForwardSpeed = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
     const bool bAirSlideQueued = AirSlideIntentDeadline > GetWorld()->GetTimeSeconds();
     if (bCanSlide && !bPerformedSlide && (!HealthComponent || HealthComponent->GetHealth() > 0.0f) &&
-        GetCharacterMovement()->IsMovingOnGround() && MovementState != EMovementState::State_Vault &&
+        GetCharacterMovement()->IsMovingOnGround() && !IsTraversalLocked() &&
         (bAirSlideQueued || bHoldingSprint || MovementState == EMovementState::State_Sprint) &&
         ForwardSpeed > WalkSpeed * 0.8f)
     {
@@ -378,13 +404,17 @@ void AFPSCharacter::StopAds()
 
 bool AFPSCharacter::IsPlayerAiming() const
 {
+    if (IsTraversalLocked())
+    {
+        return false;
+    }
     if (!HasAuthority() && !IsLocallyControlled())
     {
         return bIsAiming;
     }
 
     return bWantsToAim && MovementState != EMovementState::State_Slide &&
-        MovementState != EMovementState::State_Vault && (!InventoryComponent || !InventoryComponent->IsPerformingWeaponSwap());
+        (!InventoryComponent || !InventoryComponent->IsPerformingWeaponSwap());
 }
 
 void AFPSCharacter::RefreshAimState()
@@ -392,181 +422,6 @@ void AFPSCharacter::RefreshAimState()
     if (HasAuthority())
     {
         bIsAiming = IsPlayerAiming();
-    }
-}
-
-void AFPSCharacter::CheckVault()
-{
-    if (!bCanVault || !VaultTimelineCurve || (HealthComponent && HealthComponent->GetHealth() <= 0.0f))
-        return;
-
-    float ForwardVelocity = FVector::DotProduct(GetVelocity(), GetActorForwardVector());
-    if (!(ForwardVelocity > 0 && !bIsVaulting && GetCharacterMovement()->IsFalling()))
-        return;
-
-    // Store these for future use.
-    FVector ColliderLocation = GetCapsuleComponent()->GetComponentLocation();
-    FRotator ColliderRotation = GetCapsuleComponent()->GetComponentRotation();
-    FVector StartLocation = ColliderLocation;
-    FVector EndLocation = ColliderLocation + UKismetMathLibrary::GetForwardVector(ColliderRotation) * 75;
-    if (bDrawDebug)
-    {
-        DrawDebugCapsule(GetWorld(), StartLocation, 50, 30, FQuat::Identity, FColor::Red);
-    }
-
-    FCollisionQueryParams TraceParams;
-    TraceParams.bTraceComplex = true;
-    TraceParams.AddIgnoredActor(this);
-
-    // Checking if we are near a wall
-    if (!GetWorld()->SweepSingleByChannel(MantleHit, StartLocation, EndLocation, FQuat::Identity, ECC_WorldStatic, FCollisionShape::MakeCapsule(30, 50), TraceParams))
-        return;
-    if (!MantleHit.bBlockingHit)
-        return;
-
-    FVector ForwardImpactPoint = MantleHit.ImpactPoint;
-    FVector ForwardImpactNormal = MantleHit.ImpactNormal;
-    FVector CapsuleLocation = ForwardImpactPoint;
-    CapsuleLocation.Z = ColliderLocation.Z;
-    CapsuleLocation += ForwardImpactNormal * -15;
-    StartLocation = CapsuleLocation;
-    StartLocation.Z += 100;
-    EndLocation = CapsuleLocation;
-
-    // Checking if we can stand up on the wall that we've hit
-    if (!GetWorld()->SweepSingleByChannel(MantleHit, StartLocation, EndLocation, FQuat::Identity, ECC_WorldStatic, FCollisionShape::MakeSphere(1), TraceParams))
-        return;
-    if (!GetCharacterMovement()->IsWalkable(MantleHit))
-        return;
-
-    FVector SecondaryVaultStartLocation = MantleHit.ImpactPoint;
-    SecondaryVaultStartLocation.Z += 5;
-    FVector SecondaryVaultEndLocation = SecondaryVaultStartLocation;
-    SecondaryVaultEndLocation.Z = 0;
-    FVector SecondaryVaultHeightCheckLocation = SecondaryVaultStartLocation;
-    SecondaryVaultHeightCheckLocation.Z += VaultSpaceHeight;
-
-    if (bDrawDebug)
-    {
-        DrawDebugSphere(GetWorld(), SecondaryVaultStartLocation, 10, 8, FColor::Orange);
-    }
-
-    float InitialTraceHeight = 0;
-    float PreviousTraceHeight = 0;
-    float CurrentTraceHeight = 0;
-    bool bInitialSwitch = false;
-    bool bVaultFailed = true;
-
-    int i;
-
-    FVector ForwardAddition = UKismetMathLibrary::GetForwardVector(ColliderRotation) * 5;
-    float CalculationHeight = GetCapsuleComponent()->GetScaledCapsuleHalfHeight() + 2;
-    float ScaledCapsuleWithoutHemisphere = GetCapsuleComponent()->GetScaledCapsuleHalfHeight_WithoutHemisphere();
-
-    // Tracing downwards VaultTraceAmount times and looking for a significant change in height followed by a space large enough to stand
-    for (i = 0; i <= VaultTraceAmount; i++)
-    {
-        SecondaryVaultStartLocation += ForwardAddition;
-        SecondaryVaultEndLocation += ForwardAddition;
-        SecondaryVaultHeightCheckLocation += ForwardAddition;
-        bVaultFailed = true;
-        if (!GetWorld()->LineTraceSingleByChannel(VaultHit, SecondaryVaultStartLocation, SecondaryVaultEndLocation, ECC_WorldStatic, TraceParams))
-            continue;
-        if (bDrawDebug)
-        {
-            DrawDebugLine(GetWorld(), SecondaryVaultStartLocation, VaultHit.ImpactPoint, FColor::Red, false, 10.0f, 0.0f, 2.0f);
-        }
-
-        if (bDrawDebug)
-        {
-            DrawDebugLine(GetWorld(), SecondaryVaultStartLocation, SecondaryVaultHeightCheckLocation, FColor::Green, false, 10.0f, 0.0f, 2.0f);
-        }
-        if (GetWorld()->LineTraceSingleByChannel(VaultHeightHit, SecondaryVaultStartLocation, SecondaryVaultHeightCheckLocation, ECC_WorldStatic, TraceParams))
-            break;
-
-        float TraceLength = SecondaryVaultStartLocation.Z - VaultHit.ImpactPoint.Z;
-        if (!bInitialSwitch)
-        {
-            InitialTraceHeight = TraceLength;
-            bInitialSwitch = true;
-        }
-
-        PreviousTraceHeight = CurrentTraceHeight;
-        CurrentTraceHeight = TraceLength;
-        if (!(!(FMath::IsNearlyEqual(CurrentTraceHeight, InitialTraceHeight, 20.0f)) && CurrentTraceHeight < MaxMantleHeight))
-            continue;
-
-        if (!FMath::IsNearlyEqual(PreviousTraceHeight, CurrentTraceHeight, 3.0f))
-            continue;
-
-        FVector DownTracePoint = VaultHit.Location;
-        DownTracePoint.Z = VaultHit.ImpactPoint.Z;
-
-        FVector CalculationVector = FVector::ZeroVector;
-        CalculationVector.Z = CalculationHeight;
-        DownTracePoint += CalculationVector;
-        StartLocation = DownTracePoint;
-        StartLocation.Z += ScaledCapsuleWithoutHemisphere;
-        EndLocation = DownTracePoint;
-        EndLocation.Z -= ScaledCapsuleWithoutHemisphere;
-
-        if (bDrawDebug)
-        {
-            DrawDebugCapsule(GetWorld(), StartLocation, GetCapsuleComponent()->GetUnscaledCapsuleHalfHeight(), GetCapsuleComponent()->GetUnscaledCapsuleRadius(), FQuat::Identity, FColor::Green, false, 10.0f);
-        }
-        if (GetWorld()->SweepSingleByChannel(VaultHit, StartLocation, EndLocation, FQuat::Identity, ECC_WorldStatic, FCollisionShape::MakeSphere(GetCapsuleComponent()->GetUnscaledCapsuleRadius()), TraceParams))
-            continue;
-
-        // If we find such a location, break the loop and vault
-        ForwardImpactNormal.X -= 1;
-        ForwardImpactNormal.Y -= 1;
-        VaultTargetLocation = FTransform(UKismetMathLibrary::MakeRotFromX(ForwardImpactNormal), DownTracePoint);
-        bIsVaulting = true;
-        Vault(VaultTargetLocation);
-        bVaultFailed = false;
-        break;
-    }
-
-    if (!bVaultFailed)
-        return;
-
-    // If the vault has failed (there is no space or the surface is too high), we proceed to perform the mantle logic
-
-    FVector DownTracePoint = MantleHit.Location;
-    DownTracePoint.Z = MantleHit.ImpactPoint.Z;
-
-    FVector CalculationVector = FVector::ZeroVector;
-    CalculationVector.Z = GetCapsuleComponent()->GetScaledCapsuleHalfHeight() + 2;
-    DownTracePoint += CalculationVector;
-    StartLocation = DownTracePoint;
-    StartLocation.Z += GetCapsuleComponent()->GetScaledCapsuleHalfHeight_WithoutHemisphere();
-    EndLocation = DownTracePoint;
-    EndLocation.Z -= GetCapsuleComponent()->GetScaledCapsuleHalfHeight_WithoutHemisphere();
-
-    // Looking for a safe place to mantle to
-    if (GetWorld()->SweepSingleByChannel(MantleHit, StartLocation, EndLocation, FQuat::Identity, ECC_WorldStatic,
-                                         FCollisionShape::MakeSphere(GetCapsuleComponent()->GetUnscaledCapsuleRadius()),
-                                         TraceParams))
-        return;
-
-    ForwardImpactNormal.X -= 1;
-    ForwardImpactNormal.Y -= 1;
-    VaultTargetLocation = FTransform(UKismetMathLibrary::MakeRotFromX(ForwardImpactNormal), DownTracePoint);
-    bIsVaulting = true;
-
-    // Calling vault with our mantle target point
-    Vault(VaultTargetLocation);
-}
-
-// Progresses the timeline that is used to vault the character
-void AFPSCharacter::TimelineProgress(const float Value)
-{
-    const FVector NewLocation = FMath::Lerp(VaultStartLocation.GetLocation(), VaultEndLocation.GetLocation(), Value);
-    SetActorLocation(NewLocation);
-    if (Value == 1)
-    {
-        bIsVaulting = false;
-        UpdateMovementState(EMovementState::State_Walk);
     }
 }
 
@@ -626,53 +481,180 @@ bool AFPSCharacter::HasSpaceToStandUp() const
     return true;
 }
 
-void AFPSCharacter::Vault(const FTransform TargetTransform)
+bool AFPSCharacter::IsTraversalLocked() const
 {
-    if (HasAuthority())
+    if (GetLocalRole() == ROLE_SimulatedProxy)
     {
-        Multi_Vault(TargetTransform);
+        return TraversalState.Type != ETraversalType::None;
     }
-    else if (IsLocallyControlled())
-    {
-        Multi_Vault_Implementation(TargetTransform);
-        Server_Vault();
-    }
+    return CastChecked<UFPSMovementComponent>(GetCharacterMovement())->HasTraversalLock();
 }
 
-void AFPSCharacter::Server_Vault_Implementation()
+namespace
 {
-    CheckVault();
+float TraversalServerTime(const UWorld& World)
+{
+    const AGameStateBase* GameState = World.GetGameState();
+    return GameState ? GameState->GetServerWorldTimeSeconds() : World.GetTimeSeconds();
 }
 
-void AFPSCharacter::Multi_Vault_Implementation(const FTransform TargetTransform)
+void UpdateTraversalMontage(USkeletalMeshComponent* Mesh, UAnimMontage* Previous, UAnimMontage* Next,
+    float Duration, float Elapsed)
 {
-    if (IsLocallyControlled() && VaultTimeline.IsPlaying())
+    if (UAnimInstance* Anim = Mesh->GetAnimInstance())
     {
-        VaultEndLocation = TargetTransform;
+        if (Previous)
+        {
+            Anim->Montage_Stop(0.08f, Previous);
+        }
+        if (Next && Duration > 0.0f && Next->RateScale > 0.0f)
+        {
+            // Use the shared movement window even when the source clips have different lengths.
+            const float EffectiveRate = FMath::Clamp(Next->GetPlayLength() / Duration, 0.1f, 8.0f);
+            const float Position = Elapsed * EffectiveRate;
+            if (Position < Next->GetPlayLength())
+            {
+                Anim->Montage_Play(Next, EffectiveRate / Next->RateScale,
+                    EMontagePlayReturnType::MontageLength, Position, false);
+            }
+        }
+    }
+}
+}
+
+UAnimMontage* AFPSCharacter::GetThirdPersonTraversalMontage(ETraversalType Type) const
+{
+    UAnimMontage* Montage = nullptr;
+    switch (Type)
+    {
+    case ETraversalType::LowVault: Montage = TP_LowVaultMontage; break;
+    case ETraversalType::LowMantle: Montage = TP_LowMantleMontage; break;
+    case ETraversalType::MidVault: Montage = TP_MidVaultMontage; break;
+    case ETraversalType::MidMantle: Montage = TP_MidMantleMontage; break;
+    default: return nullptr;
+    }
+    return Montage ? Montage : TPTraversalFallbackMontage.Get();
+}
+
+void AFPSCharacter::ApplyTraversalState(const FFPSTraversalPath& Path)
+{
+    if (!Path.IsActive())
+    {
+        if (TraversalState.Type == ETraversalType::None)
+        {
+            return;
+        }
+
+        TraversalState.Type = ETraversalType::None;
+        OnRep_TraversalState();
+        UpdateMovementState(ResolveMovementState(GetMovementInputFlags(), GetCharacterMovement()->GetCurrentAcceleration(),
+            EMovementState::State_Walk, false));
+        if (HasAuthority())
+        {
+            RetryEmptyReload();
+            ForceNetUpdate();
+        }
+        else if (AWeaponBase* Weapon = InventoryComponent ? InventoryComponent->GetCurrentWeapon() : nullptr)
+        {
+            Weapon->PlayDeferredReloadAnimations(*this);
+        }
+        if (IsLocallyControlled() && bWantsToFire && !PendingEmptyReload)
+        {
+            if (HasAuthority())
+            {
+                ResumeFireInput();
+            }
+            else
+            {
+                // Finish recording the exit move before the fire RPC flushes server moves.
+                GetWorldTimerManager().SetTimerForNextTick(this, &AFPSCharacter::ResumeFireInput);
+            }
+        }
         return;
     }
 
-    VaultStartLocation = GetActorTransform();
-    VaultEndLocation = TargetTransform;
-    UpdateMovementState(EMovementState::State_Vault);
-    if (VaultMontage)
+    if (TraversalState.TraversalId == Path.RequestId && TraversalState.Type == Path.Type)
     {
-        if (UAnimInstance* AnimInstance = HandsMeshComp->GetAnimInstance())
+        return;
+    }
+
+    const bool bEntering = TraversalState.Type == ETraversalType::None;
+    TraversalState.TraversalId = Path.RequestId;
+    TraversalState.Type = Path.Type;
+    TraversalState.Duration = Path.Duration;
+    TraversalState.ServerStartTime = TraversalServerTime(*GetWorld()) - Path.Elapsed;
+    UpdateMovementState(EMovementState::State_Vault);
+
+    if (bEntering)
+    {
+        GetWorldTimerManager().ClearTimer(SlideStop);
+        bPerformedSlide = false;
+        bWantsToSlide = false;
+        AirSlideIntentDeadline = 0.0;
+        if (AWeaponBase* Weapon = InventoryComponent ? InventoryComponent->GetCurrentWeapon() : nullptr)
         {
-            AnimInstance->Montage_Play(VaultMontage);
-        }
-        if (UAnimInstance* AnimInstance = ThirdPersonMesh->GetAnimInstance())
-        {
-            AnimInstance->Montage_Play(VaultMontage);
+            if (HasAuthority())
+            {
+                const bool bResumeEmpty = PendingEmptyReload == Weapon ||
+                    (Weapon->IsReloading() && Weapon->bReloadStartedEmpty);
+                CancelWeaponActionsForSwap(Weapon);
+                if (bResumeEmpty)
+                {
+                    PendingEmptyReload = Weapon;
+                }
+            }
+            else
+            {
+                Weapon->StopFire();
+                Weapon->CancelRecoilRecovery();
+                if (Weapon->IsReloading() && !Weapon->bReloadAnimationsDeferred)
+                {
+                    Weapon->StopReloadAnimations(*this);
+                    Weapon->bReloadAnimationsDeferred = true;
+                    Weapon->bReloadInterruptedByTraversal = true;
+                }
+            }
         }
     }
-    VaultTimeline.PlayFromStart();
+
+    OnRep_TraversalState();
+    if (HasAuthority())
+    {
+        ForceNetUpdate();
+    }
+}
+
+void AFPSCharacter::OnRep_TraversalState()
+{
+    if (!bTraversalPresentationReady ||
+        (PresentedTraversalId == TraversalState.TraversalId && PresentedTraversalType == TraversalState.Type))
+    {
+        return;
+    }
+
+    const ETraversalType PreviousType = PresentedTraversalType;
+    const float Elapsed = FMath::Max(0.0f, TraversalServerTime(*GetWorld()) - TraversalState.ServerStartTime);
+    const ETraversalType NextType = Elapsed < TraversalState.Duration ? TraversalState.Type : ETraversalType::None;
+    PresentedTraversalId = TraversalState.TraversalId;
+    PresentedTraversalType = NextType;
+
+    if (IsLocallyControlled())
+    {
+        UpdateTraversalMontage(HandsMeshComp, PreviousType != ETraversalType::None ? FPTraversalMontage.Get() : nullptr,
+            NextType != ETraversalType::None ? FPTraversalMontage.Get() : nullptr,
+            TraversalState.Duration, Elapsed);
+    }
+    UAnimMontage* Previous = GetThirdPersonTraversalMontage(PreviousType);
+    UAnimMontage* Next = GetThirdPersonTraversalMontage(NextType);
+    UpdateTraversalMontage(ThirdPersonMesh, Previous, Next, TraversalState.Duration, Elapsed);
+    UpdateTraversalMontage(ShadowMesh, Previous, Next, TraversalState.Duration, Elapsed);
 }
 
 void AFPSCharacter::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
 {
     Super::GetLifetimeReplicatedProps(OutLifetimeProps);
     DOREPLIFETIME_CONDITION(AFPSCharacter, MovementState, COND_SkipOwner);
+    DOREPLIFETIME_CONDITION(AFPSCharacter, TraversalState, COND_SimulatedOnly);
     DOREPLIFETIME_CONDITION(AFPSCharacter, bIsAiming, COND_SkipOwner);
     DOREPLIFETIME(AFPSCharacter, MovementProfile);
 }
@@ -683,7 +665,6 @@ void AFPSCharacter::OnRep_MovementState()
     bIsCrouching = MovementState == EMovementState::State_Crouch;
     bIsWalking = MovementState == EMovementState::State_Walk;
     bIsSliding = MovementState == EMovementState::State_Slide;
-    bIsVaulting = MovementState == EMovementState::State_Vault;
     ApplyMovementTuning(MovementState);
 }
 
@@ -712,7 +693,8 @@ void AFPSCharacter::UpdateMovementState(EMovementState NewState)
             Weapon->CancelReload();
         }
     }
-    else if (HasAuthority() && PreviousState == EMovementState::State_Slide && PendingEmptyReload)
+    else if (HasAuthority() && PreviousState == EMovementState::State_Slide &&
+        NewState != EMovementState::State_Vault && PendingEmptyReload)
     {
         RetryEmptyReload();
     }
@@ -769,7 +751,7 @@ void AFPSCharacter::ApplyServerMovementIntent(uint8 Flags)
 EMovementState AFPSCharacter::ResolveMovementState(uint8 Flags, const FVector& MoveAcceleration,
     EMovementState PriorState, bool bReloading) const
 {
-    if (PriorState == EMovementState::State_Slide || PriorState == EMovementState::State_Vault)
+    if (PriorState == EMovementState::State_Slide)
     {
         return PriorState;
     }
@@ -857,8 +839,6 @@ void AFPSCharacter::Tick(const float DeltaTime)
 {
     Super::Tick(DeltaTime);
 
-    VaultTimeline.TickTimeline(DeltaTime);
-
     if (!HasAuthority() && !IsLocallyControlled())
     {
         UpdateMovementCapsule(MovementState, DeltaTime);
@@ -929,11 +909,6 @@ void AFPSCharacter::Tick(const float DeltaTime)
         }
     }
 
-    if (HasAuthority() || IsLocallyControlled())
-    {
-        CheckVault();
-    }
-
     // Checks the floor angle to determine whether we should keep sliding or not
     CheckGroundAngle(DeltaTime);
 
@@ -985,6 +960,8 @@ void AFPSCharacter::SetupPlayerInputComponent(UInputComponent *PlayerInputCompon
         {
             // Jumping
             PlayerEnhancedInputComponent->BindAction(JumpAction, ETriggerEvent::Started, this, &AFPSCharacter::Jump);
+            PlayerEnhancedInputComponent->BindAction(JumpAction, ETriggerEvent::Completed, this, &AFPSCharacter::StopJumping);
+            PlayerEnhancedInputComponent->BindAction(JumpAction, ETriggerEvent::Canceled, this, &AFPSCharacter::StopJumping);
         }
 
         if (SprintAction)
@@ -1013,6 +990,7 @@ void AFPSCharacter::SetupPlayerInputComponent(UInputComponent *PlayerInputCompon
             // Aiming
             PlayerEnhancedInputComponent->BindAction(AimAction, ETriggerEvent::Started, this, &AFPSCharacter::StartAds);
             PlayerEnhancedInputComponent->BindAction(AimAction, ETriggerEvent::Completed, this, &AFPSCharacter::StopAds);
+            PlayerEnhancedInputComponent->BindAction(AimAction, ETriggerEvent::Canceled, this, &AFPSCharacter::StopAds);
         }
 
         if (CrouchAction)
@@ -1026,6 +1004,7 @@ void AFPSCharacter::SetupPlayerInputComponent(UInputComponent *PlayerInputCompon
             // Firing
             PlayerEnhancedInputComponent->BindAction(FiringAction, ETriggerEvent::Started, this, &AFPSCharacter::Fire);
             PlayerEnhancedInputComponent->BindAction(FiringAction, ETriggerEvent::Completed, this, &AFPSCharacter::StopFire);
+            PlayerEnhancedInputComponent->BindAction(FiringAction, ETriggerEvent::Canceled, this, &AFPSCharacter::StopFire);
         }
         if (ReloadAction)
         {
@@ -1067,7 +1046,7 @@ void AFPSCharacter::Fire()
 void AFPSCharacter::TryFireCurrentWeapon()
 {
     AWeaponBase* Weapon = InventoryComponent ? InventoryComponent->GetCurrentWeapon() : nullptr;
-    if (!IsCurrentWeaponReady(Weapon) || Weapon->IsReloading())
+    if (IsTraversalLocked() || !IsCurrentWeaponReady(Weapon) || Weapon->IsReloading())
     {
         return;
     }
@@ -1107,7 +1086,7 @@ bool AFPSCharacter::Server_Fire_Validate(AWeaponBase* ExpectedWeapon, FRotator A
 
 void AFPSCharacter::Server_Fire_Implementation(AWeaponBase* ExpectedWeapon, FRotator Aim, bool bAimPressed)
 {
-    if (!IsCurrentWeaponReady(ExpectedWeapon))
+    if (IsTraversalLocked() || !IsCurrentWeaponReady(ExpectedWeapon))
     {
         return;
     }
@@ -1157,7 +1136,7 @@ void AFPSCharacter::Server_StopFire_Implementation()
 void AFPSCharacter::Reload()
 {
     AWeaponBase* Weapon = InventoryComponent ? InventoryComponent->GetCurrentWeapon() : nullptr;
-    if (!IsCurrentWeaponReady(Weapon))
+    if (IsTraversalLocked() || !IsCurrentWeaponReady(Weapon))
     {
         return;
     }
@@ -1186,7 +1165,7 @@ bool AFPSCharacter::TryBeginReload(AWeaponBase* ExpectedWeapon, EReloadReason Re
         return false;
     }
 
-    if (MovementState == EMovementState::State_Slide)
+    if (IsTraversalLocked() || MovementState == EMovementState::State_Slide)
     {
         if (bAutomatic)
         {
@@ -1222,7 +1201,7 @@ bool AFPSCharacter::TryBeginReload(AWeaponBase* ExpectedWeapon, EReloadReason Re
 bool AFPSCharacter::CanCommitWeaponReload() const
 {
     const FMovementVariables* Movement = MovementDataMap.Find(MovementState);
-    return MovementState != EMovementState::State_Slide && (!Movement || Movement->bCanReload);
+    return !IsTraversalLocked() && MovementState != EMovementState::State_Slide && (!Movement || Movement->bCanReload);
 }
 
 void AFPSCharacter::RetryEmptyReload()

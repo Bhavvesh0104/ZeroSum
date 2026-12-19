@@ -41,7 +41,8 @@ void UInventoryComponent::SwapToSecondary() { LocalSwap(1); }
 
 void UInventoryComponent::LocalSwap(int SlotId)
 {
-    if (CurrentWeaponSlot == SlotId || bPerformingWeaponSwap ||
+    AFPSCharacter* Player = Cast<AFPSCharacter>(GetOwner());
+    if ((Player && Player->IsTraversalLocked()) || CurrentWeaponSlot == SlotId || bPerformingWeaponSwap ||
         SlotId < 0 || SlotId >= NumberOfWeaponSlots)
     {
         return;
@@ -55,7 +56,7 @@ void UInventoryComponent::LocalSwap(int SlotId)
     bPerformingWeaponSwap = true;
     TargetWeaponSlot = SlotId;
     float UnequipTime = 0.2f;
-    if (AFPSCharacter* Player = Cast<AFPSCharacter>(GetOwner()))
+    if (Player)
     {
         Player->CancelWeaponActionsForSwap(CurrentWeapon);
         if (CurrentWeapon)
@@ -147,7 +148,7 @@ void UInventoryComponent::SwapWeapon(const int SlotId)
     {
         return;
     }
-    if (!IsValid(EquippedWeapons.FindRef(SlotId)) || CurrentWeaponSlot == SlotId)
+    if (Player->IsTraversalLocked() || !IsValid(EquippedWeapons.FindRef(SlotId)) || CurrentWeaponSlot == SlotId)
     {
         if (!Player->IsLocallyControlled())
         {
@@ -266,7 +267,7 @@ void UInventoryComponent::Inspect()
 {
 	if (CurrentWeapon)
 	{
-		if (const AFPSCharacter *FPSCharacter = Cast<AFPSCharacter>(GetOwner()))
+		if (const AFPSCharacter* FPSCharacter = Cast<AFPSCharacter>(GetOwner()); FPSCharacter && !FPSCharacter->IsTraversalLocked())
 		{
 			if (CurrentWeapon->GetStaticWeaponData()->HandsInspect)
 			{

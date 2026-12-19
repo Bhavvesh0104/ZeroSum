@@ -1,5 +1,6 @@
 #include "ZeroSumLobbyGameMode.h"
 #include "ZeroSumLobbyGameState.h"
+#include "ZeroSumGameInstance.h"
 #include "ZeroSumPlayerState.h"
 
 AZeroSumLobbyGameMode::AZeroSumLobbyGameMode()
@@ -22,6 +23,10 @@ void AZeroSumLobbyGameMode::UpdateSelectedMap(const FString& MapName)
 {
 	if (AZeroSumLobbyGameState* GS = GetGameState<AZeroSumLobbyGameState>())
 	{
+		if (!UZeroSumGameInstance::GetLobbyMapNames().Contains(MapName) || GS->SelectedMapName == MapName)
+		{
+			return;
+		}
 		GS->SelectedMapName = MapName;
 		GS->OnRep_SelectedMap(); // Force the multicast on the Listen Server
 	}
@@ -31,18 +36,6 @@ void AZeroSumLobbyGameMode::StartMatch()
 {
 	if (AZeroSumLobbyGameState* GS = GetGameState<AZeroSumLobbyGameState>())
 	{
-		FString MapURL = TEXT("/Game/ZeroSum/Maps/L_Arena?listen");
-		
-		// Map the dropdown string to actual directory paths
-		if (GS->SelectedMapName == TEXT("Arena"))
-		{
-			MapURL = TEXT("/Game/ZeroSum/Maps/L_Arena?listen");
-		}
-		else if (GS->SelectedMapName == TEXT("Shipment")) 
-		{
-			MapURL = TEXT("/Game/ZeroSum/Maps/L_Shipment?listen");
-		}
-
-		GetWorld()->ServerTravel(MapURL);
+		GetWorld()->ServerTravel(UZeroSumGameInstance::GetLobbyMapURL(GS->SelectedMapName));
 	}
 }

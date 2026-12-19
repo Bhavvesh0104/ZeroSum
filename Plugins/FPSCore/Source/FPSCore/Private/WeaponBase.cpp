@@ -408,6 +408,12 @@ void AWeaponBase::StartFire(FVector CameraLocation, FRotator CameraRotation)
         return;
     }
 
+    if (WeaponData.bAutomaticFire && GetLoadedAmmo() > 0 && GetWorld()->GetTimeSeconds() + 0.001 < NextShotTime)
+    {
+        ScheduleNextAutomaticShot();
+        return;
+    }
+
     if (Fire(CameraLocation, CameraRotation))
     {
         ScheduleNextAutomaticShot();
@@ -428,7 +434,7 @@ void AWeaponBase::ScheduleNextAutomaticShot()
 void AWeaponBase::AutomaticFireTimerCallback()
 {
     AFPSCharacter* Character = Cast<AFPSCharacter>(GetOwner());
-    if (!Character || !Character->CanUseWeaponForFire(this))
+    if (!Character || !Character->GetWantsToFire() || !Character->CanUseWeaponForFire(this))
     {
         StopFire();
         return;
@@ -855,8 +861,9 @@ void AWeaponBase::Multi_StartReload_Implementation(uint32 ReloadId, bool bEmpty)
     bReloadStartedEmpty = bEmpty;
     StopFire();
     // The reload multicast and the owner's swap-finish RPC use different actor channels.
-    bReloadAnimationsDeferred = !HasAuthority() && Character->IsLocallyControlled() &&
-        !Character->IsCurrentWeaponReady(this);
+    bReloadInterruptedByTraversal = !HasAuthority() && Character->IsLocallyControlled() && Character->IsTraversalLocked();
+    bReloadAnimationsDeferred = bReloadInterruptedByTraversal ||
+        (!HasAuthority() && Character->IsLocallyControlled() && !Character->IsCurrentWeaponReady(this));
     if (!bReloadAnimationsDeferred)
     {
         PlayReloadAnimations(*Character, bEmpty);
@@ -865,7 +872,7 @@ void AWeaponBase::Multi_StartReload_Implementation(uint32 ReloadId, bool bEmpty)
 
 void AWeaponBase::PlayDeferredReloadAnimations(AFPSCharacter& Character)
 {
-    if (bReloadAnimationsDeferred && bIsReloading && Character.IsCurrentWeaponReady(this))
+    if (bReloadAnimationsDeferred && bIsReloading && !Character.IsTraversalLocked() && Character.IsCurrentWeaponReady(this))
     {
         bReloadAnimationsDeferred = false;
         PlayReloadAnimations(Character, bReloadStartedEmpty);
@@ -917,7 +924,9 @@ void AWeaponBase::Multi_EndReload_Implementation(uint32 ReloadId, bool bEmpty, b
 
     bIsReloading = false;
     const bool bHadReloadAnimations = !bReloadAnimationsDeferred;
+    const bool bResumeAfterTraversalCancel = bReloadInterruptedByTraversal && !bEmpty;
     bReloadAnimationsDeferred = false;
+    bReloadInterruptedByTraversal = false;
     AFPSCharacter* Character = Cast<AFPSCharacter>(GetOwner());
     if (Character && !bCompleted && bHadReloadAnimations)
     {
@@ -926,14 +935,22 @@ void AWeaponBase::Multi_EndReload_Implementation(uint32 ReloadId, bool bEmpty, b
 
     ResetWeaponMeshPoseToIdle();
 
-    if (bCompleted && Character && Character->IsLocallyControlled())
+    if (Character && Character->IsLocallyControlled() && (bCompleted || bResumeAfterTraversalCancel))
     {
-        if (!HasAuthority())
+        if (bCompleted && !HasAuthority())
         {
             LastOwnerReloadCommit = ReloadId;
             PredictedClipSize = LoadedAmmo;
         }
-        Character->OnWeaponReloadCompleted(this);
+        if (bCompleted)
+        {
+            Character->OnWeaponReloadCompleted(this);
+        }
+        else if (Character->IsCurrentWeaponReady(this))
+        {
+            // The authority can confirm the tactical reload cancel after predicted traversal has ended.
+            Character->ResumeFireInput();
+        }
     }
 }
 

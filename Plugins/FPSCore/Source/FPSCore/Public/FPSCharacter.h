@@ -9,7 +9,7 @@
 #include "InputMappingContext.h" // Rider may mark this as unused, but this is incorrect and removal will cause issues
 #include "WeaponBase.h"
 #include "Components/InventoryComponent.h"
-#include "Components/TimelineComponent.h"
+#include "Components/FPSMovementComponent.h"
 #include "Components/HealthComponent.h"
 #include "GameFramework/Character.h"
 #include "FPSCharacter.generated.h"
@@ -18,9 +18,7 @@ class UCameraComponent;
 class USkeletalMeshComponent;
 class AWeaponBase;
 class UAnimMontage;
-class UCurveFloat;
 class UBlendSpace;
-class UFPSMovementComponent;
 
 /** Movement state enumerator holding all possible movement states */
 UENUM(BlueprintType)
@@ -127,6 +125,10 @@ public:
 	UFUNCTION(BlueprintPure, Category = "FPS Character")
 	bool CanFireInCurrentState() const
 	{
+		if (IsTraversalLocked())
+		{
+			return false;
+		}
 		if (MovementDataMap.Contains(MovementState))
 		{
 			return MovementDataMap[MovementState].bCanFire;
@@ -204,6 +206,7 @@ public:
 
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 
+	bool IsTraversalLocked() const;
 	bool IsCurrentWeaponReady(const AWeaponBase* Weapon) const;
 	bool CanUseWeaponForFire(const AWeaponBase* Weapon) const;
 	FVector GetWeaponViewOrigin() const;
@@ -242,13 +245,6 @@ protected:
 
 	UFUNCTION(Server, Reliable)
 	void Server_Reload(AWeaponBase* ExpectedWeapon);
-
-	UFUNCTION(Server, Reliable)
-	void Server_Vault();
-
-	UFUNCTION(NetMulticast, Reliable)
-	void Multi_Vault(const FTransform TargetTransform);
-	void Multi_Vault_Implementation(const FTransform TargetTransform);
 
 	UFUNCTION(Server, Reliable)
 	void Server_RequestSlide(bool bStart);
@@ -304,9 +300,23 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category = "Animations | Sequences")
 	UAnimSequence *Anim_Sprint;
 
-	/** Hand montage, played during vault */
-	UPROPERTY(EditDefaultsOnly, Category = "Animations | Montages")
-	UAnimMontage *VaultMontage;
+	UPROPERTY(EditDefaultsOnly, Category = "Animations | Traversal")
+	TObjectPtr<UAnimMontage> FPTraversalMontage;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Animations | Traversal")
+	TObjectPtr<UAnimMontage> TP_LowVaultMontage;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Animations | Traversal")
+	TObjectPtr<UAnimMontage> TP_LowMantleMontage;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Animations | Traversal")
+	TObjectPtr<UAnimMontage> TP_MidVaultMontage;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Animations | Traversal")
+	TObjectPtr<UAnimMontage> TP_MidMantleMontage;
+
+	UPROPERTY(EditDefaultsOnly, Category = "Animations | Traversal")
+	TObjectPtr<UAnimMontage> TPTraversalFallbackMontage;
 
 	/** FP Slide montage */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "Animations | Montages")
@@ -335,6 +345,11 @@ private:
 	void RefreshAimState();
 	void TryFireCurrentWeapon();
 	void RetryEmptyReload();
+	void ApplyTraversalState(const FFPSTraversalPath& Path);
+	UAnimMontage* GetThirdPersonTraversalMontage(ETraversalType Type) const;
+
+	UFUNCTION()
+	void OnRep_TraversalState();
 
 	UFUNCTION()
 	void OnRep_MovementState();
@@ -344,6 +359,8 @@ private:
 
 	virtual void PawnClientRestart() override;
 	virtual void Jump() override;
+	virtual void StopJumping() override;
+	float GetTraversalForwardInput(const FVector& Input) const;
 
 	/** Alternative to the built in Crouch function
 	 *  Handles crouch input and decides what action to perform based on the character's current state
@@ -373,23 +390,11 @@ private:
 	/** Slide Timing Out */
 	void TimeOutSlide();
 
-	/** Function that runs on tick and checks if we should execute the Vault() functions */
-	void CheckVault();
-
-	/** Function that actually executes the Vault
-	 * @param TargetTransform The location to which to interpolate the player
-	 */
-	void Vault(FTransform TargetTransform);
-
 	/** Checks the angle of the floor to determine slide behaviour */
 	void CheckGroundAngle(float DeltaTime);
 
 	/** Trace above the player to make sure we have enough space to stand up */
 	bool HasSpaceToStandUp() const;
-
-	/** Ticks the timeline */
-	UFUNCTION()
-	void TimelineProgress(float Value);
 
 	/** Move the character left/right and forward/back
 	 *	@param Value The value passed in by the Input Component
@@ -458,22 +463,6 @@ private:
 	UPROPERTY(EditDefaultsOnly, Category = "Movement | Vault")
 	bool bCanVault = true;
 
-	/** The height of the highest surface that the player can mantle up onto */
-	UPROPERTY(EditDefaultsOnly, Category = "Movement | Vault")
-	float MaxMantleHeight = 200.0f;
-
-	/** The amount of traces to draw for vault collision checks, to get distance in unreal units, multiply by 5 */
-	UPROPERTY(EditDefaultsOnly, Category = "Movement | Vault")
-	int VaultTraceAmount = 25.0f;
-
-	/** The amount of unreal units that need to be free above an obstacle for the player to be able to vault over it */
-	UPROPERTY(EditDefaultsOnly, Category = "Movement | Vault")
-	float VaultSpaceHeight = 50.0f;
-
-	/** Curve that controls motion during vault */
-	UPROPERTY(EditAnywhere, Category = "Movement | Vault")
-	UCurveFloat *VaultTimelineCurve;
-
 	/** A map holding data for each movement state */
 	UPROPERTY(EditDefaultsOnly, Category = "Movement | Data")
 	TMap<EMovementState, FMovementVariables> MovementDataMap;
@@ -498,6 +487,13 @@ private:
 	UPROPERTY(ReplicatedUsing = OnRep_MovementState)
 	EMovementState MovementState = EMovementState::State_Idle;
 
+	UPROPERTY(ReplicatedUsing = OnRep_TraversalState)
+	FFPSTraversalState TraversalState;
+
+	bool bTraversalPresentationReady = false;
+	uint32 PresentedTraversalId = 0;
+	ETraversalType PresentedTraversalType = ETraversalType::None;
+
 	UPROPERTY(Replicated)
 	FFPSMovementProfile MovementProfile;
 
@@ -512,18 +508,8 @@ private:
 
 	FTimerHandle PendingReloadTimer;
 
-	/** The timeline for vaulting (generated from the curve) */
-	UPROPERTY()
-	FTimeline VaultTimeline;
-
 	/** Hit results for various line traces */
 	FHitResult FootstepHit;
-
-	FHitResult VaultHit;
-
-	FHitResult VaultHeightHit;
-
-	FHitResult MantleHit;
 
 	FHitResult AngleHit;
 
@@ -542,9 +528,6 @@ private:
 	/** Whether the player is actually aiming down sights */
 	UPROPERTY(Replicated)
 	bool bIsAiming = false;
-
-	/** Whether we are currently vaulting or not */
-	bool bIsVaulting = false;
 
 	/** Whether the player is holding the crouch button */
 	bool bHoldingCrouch = false;
@@ -568,17 +551,13 @@ private:
 	/** Whether the character is crouching */
 	bool bIsCrouching = false;
 
-	/** The start location of a vaulting or mantle */
-	FTransform VaultStartLocation;
-
-	/** The end location of a vault or mantle */
-	FTransform VaultEndLocation;
-
 	/** Set automatically, the base height of the capsule */
 	float DefaultCapsuleHalfHeight;
 
 	/** The current angle of the floor beneath the player */
 	float FloorAngle;
+
+	bool bJumpHeld = false;
 
 	/** The forward movement value (used to drive animations) */
 	float ForwardMovement;
@@ -609,9 +588,6 @@ private:
 
 	/** A user-driven FOV offset. This will apply an additional offset to the base FOV, whatever that may be. */
 	float FOVOffset;
-
-	/** The target location of a vault or mantle */
-	FTransform VaultTargetLocation;
 
 	/** Timer manager for sliding */
 	FTimerHandle SlideStop;
